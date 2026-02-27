@@ -32,11 +32,12 @@ var DefaultMutateOpts = MutateOpts{
 	ExpectedIterations: 5,
 	MutateArgCount:     3,
 
-	SquashWeight:     50,
-	SpliceWeight:     200,
-	InsertWeight:     100,
-	MutateArgWeight:  100,
-	RemoveCallWeight: 10,
+	SquashWeight:     0,
+	SpliceWeight:     0,
+	InsertWeight:     0,
+	MutateArgWeight:  0,
+	RemoveCallWeight: 0,
+	TCMutateWeight:   50, // TC 2D: syz_tc_run_scenario topology/timeline mutations
 }
 
 type MutateOpts struct {
@@ -47,10 +48,11 @@ type MutateOpts struct {
 	InsertWeight       int
 	MutateArgWeight    int
 	RemoveCallWeight   int
+	TCMutateWeight     int // Weight for TC 2D custom mutator (syz_tc_run_scenario).
 }
 
 func (o MutateOpts) weight() int {
-	return o.SquashWeight + o.SpliceWeight + o.InsertWeight + o.MutateArgWeight + o.RemoveCallWeight
+	return o.SquashWeight + o.SpliceWeight + o.InsertWeight + o.MutateArgWeight + o.RemoveCallWeight + o.TCMutateWeight
 }
 
 func (p *Prog) MutateWithOpts(rs rand.Source, ncalls int, ct *ChoiceTable, noMutate map[int]bool,
@@ -74,8 +76,6 @@ func (p *Prog) MutateWithOpts(rs rand.Source, ncalls int, ct *ChoiceTable, noMut
 		val := r.Intn(totalWeight)
 		val -= opts.SquashWeight
 		if val < 0 {
-			// Not all calls have anything squashable,
-			// so this has lower priority in reality.
 			ok = ctx.squashAny()
 			continue
 		}
@@ -92,6 +92,11 @@ func (p *Prog) MutateWithOpts(rs rand.Source, ncalls int, ct *ChoiceTable, noMut
 		val -= opts.MutateArgWeight
 		if val < 0 {
 			ok = ctx.mutateArg()
+			continue
+		}
+		val -= opts.TCMutateWeight
+		if val < 0 {
+			ok = ctx.mutateTC()
 			continue
 		}
 		ok = ctx.removeCall()

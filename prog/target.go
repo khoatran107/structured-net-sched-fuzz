@@ -129,6 +129,16 @@ func AllTargets() []*Target {
 	return res
 }
 
+// TypeByName returns the type with the given name from the target, or nil if not found.
+func (target *Target) TypeByName(name string) Type {
+	for _, t := range target.Types {
+		if t.Name() == name {
+			return t
+		}
+	}
+	return nil
+}
+
 // Extend extends a target with a new set of syscalls, types, and resources.
 // It is assumed that all new syscalls, types, and resources do not conflict
 // with those already present in the target.

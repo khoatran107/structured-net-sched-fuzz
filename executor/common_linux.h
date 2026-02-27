@@ -108,8 +108,9 @@ static bool write_file(const char* file, const char* what, ...)
 }
 #endif
 
-#if SYZ_EXECUTOR || SYZ_NET_DEVICES || SYZ_NET_INJECTION || SYZ_DEVLINK_PCI || SYZ_WIFI || SYZ_802154 || \
-    __NR_syz_genetlink_get_family_id || __NR_syz_80211_inject_frame || __NR_syz_80211_join_ibss || SYZ_NIC_VF
+#if SYZ_EXECUTOR || SYZ_NET_DEVICES || SYZ_NET_INJECTION || SYZ_DEVLINK_PCI || SYZ_WIFI || SYZ_802154 ||         \
+    __NR_syz_genetlink_get_family_id || __NR_syz_80211_inject_frame || __NR_syz_80211_join_ibss || SYZ_NIC_VF || \
+    __NR_syz_tc_run_scenario
 #include <arpa/inet.h>
 #include <errno.h>
 #include <net/if.h>
@@ -158,7 +159,7 @@ static void netlink_attr(struct nlmsg* nlmsg, int typ,
 	nlmsg->pos += NLMSG_ALIGN(attr->nla_len);
 }
 
-#if SYZ_EXECUTOR || SYZ_NET_DEVICES || SYZ_802154
+#if SYZ_EXECUTOR || SYZ_NET_DEVICES || SYZ_802154 || __NR_syz_tc_run_scenario
 static void netlink_nest(struct nlmsg* nlmsg, int typ)
 {
 	struct nlattr* attr = (struct nlattr*)nlmsg->pos;
@@ -319,10 +320,197 @@ static int netlink_send_ext(struct nlmsg* nlmsg, int sock,
 	return -errno;
 }
 
-#if SYZ_EXECUTOR || SYZ_NET_DEVICES || SYZ_NET_INJECTION || SYZ_DEVLINK_PCI || SYZ_WIFI || SYZ_802154
+#if SYZ_EXECUTOR || SYZ_NET_DEVICES || SYZ_NET_INJECTION || SYZ_DEVLINK_PCI || SYZ_WIFI || SYZ_802154 || __NR_syz_tc_run_scenario
 static int netlink_send(struct nlmsg* nlmsg, int sock)
 {
 	return netlink_send_ext(nlmsg, sock, 0, NULL, true);
+}
+#endif
+
+#if SYZ_EXECUTOR || __NR_syz_tc_run_scenario
+#include <linux/pkt_sched.h>
+
+/* Match syz-lang layout: parent_id int8, role int8, kind int8, data_offset int32, data_len int32 */
+struct syz_tc_node_header {
+	int8_t parent_id;
+	int8_t role;
+	int8_t kind;
+	int8_t _pad1;
+	int32_t data_offset;
+	int32_t data_len;
+} __attribute__((packed));
+
+/* tc_op_traffic: target_id int8, packet_len int16, priority int32 */
+struct syz_tc_op_traffic {
+	int8_t target_id;
+	int8_t _pad1;
+	int16_t packet_len;
+	int32_t priority;
+} __attribute__((packed));
+
+/* tc_op_update: target_id int8, new_offset int32, new_len int32 */
+struct syz_tc_op_update {
+	int8_t target_id;
+	int8_t _pad[3];
+	int32_t new_offset;
+	int32_t new_len;
+} __attribute__((packed));
+
+#define SYZ_TC_MAX_NODES 64
+#define SYZ_TC_BLOB_MAX 2048
+#define SYZ_TC_ROLE_QDISC 0
+#define SYZ_TC_ROLE_CLASS 1
+#define SYZ_TC_ACT_TRAFFIC 0
+#define SYZ_TC_ACT_UPDATE 1
+
+/* Must match tcQdiscKindDefs in prog/mutator_tc.go. */
+static const char* syz_tc_qdisc_kind_strs[] = {
+	"cake", "cbq", "cbs", "choke", "codel", "etf", "bfifo", "pfifo", "pfifo_head_drop",
+	"fq", "fq_codel", "fq_pie", "gred", "hfsc", "hhf", "htb", "mqprio", "multiq",
+	"netem", "pie", "prio", "plug", "red", "rr", "sfb", "sfq", "skbprio", "taprio", "tbf",
+	"atm", "drr", "blackhole", "clsact", "pfifo_fast", "qfq", "ingress", "mq",
+};
+/* Kind is always index into tcQdiscKindDefs; both qdisc and class use the same table. */
+static const char* syz_tc_kind_str(int8_t kind)
+{
+	unsigned int k = (unsigned int)kind;
+	if (k < sizeof(syz_tc_qdisc_kind_strs) / sizeof(syz_tc_qdisc_kind_strs[0]))
+		return syz_tc_qdisc_kind_strs[k];
+	return "pfifo_fast";
+}
+
+static long syz_tc_run_scenario(volatile long a0, volatile long a1, volatile long a2, volatile long a3,
+				volatile long a4, volatile long a5, volatile long a6, volatile long a7)
+{
+	/* syz_tc_run_scenario(topology, topo_cnt, data_blob, blob_len, timeline, time_cnt, timeline_blob, timeline_len) */
+	const struct syz_tc_node_header* topology = (const struct syz_tc_node_header*)(uintptr_t)a0;
+	uintptr_t topo_cnt = (uintptr_t)a1;
+	const char* data_blob = (const char*)(uintptr_t)a2;
+	uintptr_t blob_len = (uintptr_t)a3;
+	const char* timeline = (const char*)(uintptr_t)a4;
+	uintptr_t time_cnt = (uintptr_t)a5;
+	const char* timeline_blob = (const char*)(uintptr_t)a6;
+	uintptr_t timeline_len = (uintptr_t)a7;
+
+	if (!topology || !data_blob || topo_cnt == 0 || topo_cnt > SYZ_TC_MAX_NODES)
+		return -1;
+
+	int sock = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
+	if (sock < 0)
+		return -1;
+
+	/* Build handle_map: each qdisc gets its own major; classes under same qdisc share major, minor 1,2,3... */
+	uint32_t handle_map[SYZ_TC_MAX_NODES];
+	uint32_t qdisc_major[SYZ_TC_MAX_NODES];
+	uint32_t next_minor[SYZ_TC_MAX_NODES];
+	unsigned int i;
+	uint32_t next_major = 1;
+	memset(qdisc_major, 0, sizeof(qdisc_major));
+	memset(next_minor, 0, sizeof(next_minor));
+
+	for (i = 0; i < topo_cnt; i++) {
+		const struct syz_tc_node_header* n = &topology[i];
+		if (n->role == SYZ_TC_ROLE_QDISC) {
+			qdisc_major[i] = next_major++;
+			handle_map[i] = TC_H_MAKE(qdisc_major[i], 0);
+			next_minor[i] = 1;
+		} else {
+			/* Class: find owning qdisc (walk parent_id to qdisc), use its major and next minor */
+			int owner = (int)i;
+			while (owner >= 0 && (unsigned int)owner < topo_cnt &&
+			       topology[owner].role != SYZ_TC_ROLE_QDISC) {
+				owner = topology[owner].parent_id;
+			}
+			if (owner < 0)
+				owner = 0;
+			uint32_t maj = qdisc_major[owner];
+			uint32_t min = next_minor[owner]++;
+			handle_map[i] = TC_H_MAKE(maj, min);
+		}
+	}
+
+	struct nlmsg nlmsg;
+	const unsigned int ifindex = 1; /* loopback; real setup could use veth from env */
+
+	/* --- Phase 1: Build topology (qdisc/class) --- */
+	for (i = 0; i < topo_cnt; i++) {
+		const struct syz_tc_node_header* n = &topology[i];
+		uint32_t parent;
+		if (i == 0) {
+			parent = TC_H_ROOT; /* Root qdisc parent is always TC_H_ROOT */
+		} else if (n->parent_id < 0 || (unsigned int)n->parent_id >= i) {
+			parent = TC_H_ROOT;
+		} else {
+			parent = handle_map[(unsigned int)n->parent_id];
+		}
+		uint32_t handle = handle_map[i];
+		int32_t doff = n->data_offset;
+		int32_t dlen = n->data_len;
+		if (dlen < 0 || doff < 0 || (uintptr_t)doff + (uintptr_t)dlen > blob_len || dlen > SYZ_TC_BLOB_MAX)
+			continue;
+		const char* opts = data_blob + doff;
+
+		struct tcmsg tcm;
+		memset(&tcm, 0, sizeof(tcm));
+		tcm.tcm_family = AF_UNSPEC;
+		tcm.tcm_ifindex = ifindex;
+		tcm.tcm_handle = handle;
+		tcm.tcm_parent = parent;
+
+		int msg_type = (n->role == SYZ_TC_ROLE_CLASS) ? RTM_NEWTCLASS : RTM_NEWQDISC;
+		int flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL;
+		netlink_init(&nlmsg, msg_type, flags, &tcm, sizeof(tcm));
+		const char* kind_str = syz_tc_kind_str(n->kind);
+		netlink_attr(&nlmsg, TCA_KIND, kind_str, (int)strlen(kind_str) + 1);
+		if (dlen > 0) {
+			netlink_nest(&nlmsg, TCA_OPTIONS);
+			netlink_attr(&nlmsg, 0, opts, (int)dlen);
+			netlink_done(&nlmsg);
+		}
+		/* Use dofail=false so netlink errors (e.g. EINVAL) don't SYZFAIL during fuzzing. */
+		if (netlink_send_ext(&nlmsg, sock, 0, NULL, false) < 0)
+			debug("syz_tc_run_scenario: netlink send node %u failed: %s\n", (unsigned int)i, strerror(errno));
+	}
+
+	/* --- Phase 2: Execute timeline (traffic / update) --- */
+	const char* p = timeline;
+	for (uintptr_t t = 0; t < time_cnt && p != NULL; t++) {
+		/* Union: first byte is option index (0 = act_traffic, 1 = act_update) */
+		uint8_t tag = (uint8_t)*p;
+		p++;
+		if (tag == SYZ_TC_ACT_TRAFFIC) {
+			const struct syz_tc_op_traffic* op = (const struct syz_tc_op_traffic*)p;
+			p += sizeof(struct syz_tc_op_traffic);
+			/* Optional: inject packet via tunfd if available (e.g. syz_emit_ethernet path). */
+			(void)op;
+		} else if (tag == SYZ_TC_ACT_UPDATE) {
+			const struct syz_tc_op_update* op = (const struct syz_tc_op_update*)p;
+			p += sizeof(struct syz_tc_op_update);
+			int32_t noff = op->new_offset;
+			int32_t nlen = op->new_len;
+			if (nlen <= 0 || noff < 0 ||
+			    (uintptr_t)noff + (uintptr_t)nlen > timeline_len || nlen > SYZ_TC_BLOB_MAX)
+				continue;
+			if ((unsigned int)op->target_id >= topo_cnt)
+				continue;
+			uint32_t handle = handle_map[(unsigned int)op->target_id];
+			struct tcmsg tcm;
+			memset(&tcm, 0, sizeof(tcm));
+			tcm.tcm_family = AF_UNSPEC;
+			tcm.tcm_ifindex = ifindex;
+			tcm.tcm_handle = handle;
+			tcm.tcm_parent = TC_H_ROOT;
+			netlink_init(&nlmsg, RTM_NEWQDISC, NLM_F_REQUEST | NLM_F_ACK | NLM_F_REPLACE, &tcm, sizeof(tcm));
+			netlink_nest(&nlmsg, TCA_OPTIONS);
+			netlink_attr(&nlmsg, 0, timeline_blob + noff, (int)nlen);
+			netlink_done(&nlmsg);
+			if (netlink_send_ext(&nlmsg, sock, 0, NULL, false) < 0)
+				debug("syz_tc_run_scenario: update node %d failed: %s\n", op->target_id, strerror(errno));
+		}
+	}
+
+	close(sock);
+	return 0;
 }
 #endif
 
