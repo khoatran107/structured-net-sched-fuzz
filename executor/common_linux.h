@@ -113,10 +113,14 @@ static bool write_file(const char* file, const char* what, ...)
     __NR_syz_tc_run_scenario
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <net/if.h>
 #include <netinet/in.h>
+#include <sched.h>
 #include <stdbool.h>
+#include <stdio.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 
@@ -365,10 +369,43 @@ struct syz_tc_op_update {
 
 /* Must match tcQdiscKindDefs in prog/mutator_tc.go. */
 static const char* syz_tc_qdisc_kind_strs[] = {
-	"cake", "cbq", "cbs", "choke", "codel", "etf", "bfifo", "pfifo", "pfifo_head_drop",
-	"fq", "fq_codel", "fq_pie", "gred", "hfsc", "hhf", "htb", "mqprio", "multiq",
-	"netem", "pie", "prio", "plug", "red", "rr", "sfb", "sfq", "skbprio", "taprio", "tbf",
-	"atm", "drr", "blackhole", "clsact", "pfifo_fast", "qfq", "ingress", "mq",
+    "cake",
+    "cbq",
+    "cbs",
+    "choke",
+    "codel",
+    "etf",
+    "bfifo",
+    "pfifo",
+    "pfifo_head_drop",
+    "fq",
+    "fq_codel",
+    "fq_pie",
+    "gred",
+    "hfsc",
+    "hhf",
+    "htb",
+    "mqprio",
+    "multiq",
+    "netem",
+    "pie",
+    "prio",
+    "plug",
+    "red",
+    "rr",
+    "sfb",
+    "sfq",
+    "skbprio",
+    "taprio",
+    "tbf",
+    "atm",
+    "drr",
+    "blackhole",
+    "clsact",
+    "pfifo_fast",
+    "qfq",
+    "ingress",
+    "mq",
 };
 /* Kind is always index into tcQdiscKindDefs; both qdisc and class use the same table. */
 static const char* syz_tc_kind_str(int8_t kind)
@@ -379,9 +416,56 @@ static const char* syz_tc_kind_str(int8_t kind)
 	return "pfifo_fast";
 }
 
+int new_map(char* path, int in, int out)
+{
+	char buff[0x40] = {0};
+	snprintf(buff, sizeof(buff), "%d %d 1", in, out);
+	if (!write_file(path, buff, strlen(buff))) {
+		perror("[x] new_map() - write()");
+		return -1;
+	}
+	return 0;
+}
+
+void ulimit_max(void)
+{
+	struct rlimit limit;
+	if (getrlimit(RLIMIT_NOFILE, &limit) < 0) {
+		perror("[x] getrlimit()");
+		return;
+	}
+	limit.rlim_cur = limit.rlim_max;
+	if (setrlimit(RLIMIT_NOFILE, &limit) < 0) {
+		perror("[x] setrlimit()");
+		return;
+	}
+}
+
+int setup_sandbox(void)
+{
+	int uid = getuid();
+	int gid = getgid();
+	if (unshare(CLONE_NEWNS | CLONE_NEWUSER | CLONE_NEWNET) < 0) {
+		perror("unshare(CLONE_NEWNS|CLONE_NEWUSER|CLONE_NEWNET)");
+		return -1;
+	}
+	// Sandbox
+	char UID_MAP[] = "/proc/self/uid_map";
+	char GID_MAP[] = "/proc/self/gid_map";
+	char SETGROUPS[] = "/proc/self/setgroups";
+	write_file(SETGROUPS, "deny", strlen("deny"));
+	new_map(UID_MAP, 0, uid);
+	new_map(GID_MAP, 0, gid);
+	ulimit_max();
+	return 0;
+}
+
 static long syz_tc_run_scenario(volatile long a0, volatile long a1, volatile long a2, volatile long a3,
 				volatile long a4, volatile long a5, volatile long a6, volatile long a7)
 {
+	// if (setup_sandbox() < 0)
+	// 	return -1;
+
 	/* syz_tc_run_scenario(topology, topo_cnt, data_blob, blob_len, timeline, time_cnt, timeline_blob, timeline_len) */
 	const struct syz_tc_node_header* topology = (const struct syz_tc_node_header*)(uintptr_t)a0;
 	uintptr_t topo_cnt = (uintptr_t)a1;
@@ -507,6 +591,19 @@ static long syz_tc_run_scenario(volatile long a0, volatile long a1, volatile lon
 			if (netlink_send_ext(&nlmsg, sock, 0, NULL, false) < 0)
 				debug("syz_tc_run_scenario: update node %d failed: %s\n", op->target_id, strerror(errno));
 		}
+	}
+
+	/* --- Phase 3: Delete root qdisc (cleanup) --- */
+	if (topology[0].role == SYZ_TC_ROLE_QDISC) {
+		struct tcmsg tcm;
+		memset(&tcm, 0, sizeof(tcm));
+		tcm.tcm_family = AF_UNSPEC;
+		tcm.tcm_ifindex = ifindex;
+		tcm.tcm_handle = handle_map[0];
+		tcm.tcm_parent = TC_H_ROOT;
+		netlink_init(&nlmsg, RTM_DELQDISC, NLM_F_REQUEST | NLM_F_ACK, &tcm, sizeof(tcm));
+		if (netlink_send_ext(&nlmsg, sock, 0, NULL, false) < 0)
+			debug("syz_tc_run_scenario: delete root qdisc failed: %s\n", strerror(errno));
 	}
 
 	close(sock);

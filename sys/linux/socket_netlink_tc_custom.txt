@@ -43,4 +43,5 @@ tc_action_union [
 # -----------------------------------------------------------------------------
 # 3. Master Entry Point (pseudo-syscall)
 # -----------------------------------------------------------------------------
-syz_tc_run_scenario(topology ptr[in, array[tc_node_header]], topo_cnt len[topology], data_blob ptr[in, array[int8, 0:65536]], blob_len len[data_blob], timeline ptr[in, array[tc_action_union]], time_cnt len[timeline], timeline_blob ptr[in, array[int8, 0:65536]], timeline_len len[timeline_blob])
+type tc_topology array[tc_node_header]
+syz_tc_run_scenario(topology ptr[in, tc_topology], topo_cnt len[topology], data_blob ptr[in, array[int8, 0:65536]], blob_len len[data_blob], timeline ptr[in, array[tc_action_union]], time_cnt len[timeline], timeline_blob ptr[in, array[int8, 0:65536]], timeline_len len[timeline_blob])

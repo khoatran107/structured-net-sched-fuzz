@@ -56,6 +56,10 @@ type Target struct {
 	// and optionally any calls that need to be inserted before the arg reference.
 	SpecialTypes map[string]func(g *Gen, typ Type, dir Dir, old Arg) (Arg, []*Call)
 
+	// CustomCallGenerators allows target to generate entire calls with custom logic.
+	// Key is syscall name (e.g. "syz_tc_run_scenario"). If set, used instead of default arg generation.
+	CustomCallGenerators map[string]func(g *Gen, meta *Syscall) (*Call, []*Call)
+
 	// Resources that play auxiliary role, but widely used throughout all syscalls (e.g. pid/uid).
 	AuxResources map[string]bool
 

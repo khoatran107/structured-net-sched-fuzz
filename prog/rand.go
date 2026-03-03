@@ -628,6 +628,17 @@ func (r *randGen) generateParticularCall(s *state, meta *Syscall) (calls []*Call
 }
 
 func (r *randGen) generateParticularCallUnsafe(s *state, meta *Syscall) (calls []*Call) {
+	if r.target.CustomCallGenerators != nil {
+		if gen := r.target.CustomCallGenerators[meta.Name]; gen != nil {
+			g := &Gen{r, s}
+			c, moreCalls := gen(g, meta)
+			if c != nil {
+				moreCalls2, _ := r.patchConditionalFields(c, s)
+				r.target.assignSizesCall(c)
+				return append(append(moreCalls, moreCalls2...), c)
+			}
+		}
+	}
 	c := MakeCall(meta, nil)
 	// KFuzzTest calls restrict mutation and generation. Since calls to
 	// generateParticularCall can be recursive, we save the previous value, and

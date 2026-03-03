@@ -8,6 +8,8 @@ package prog
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
+	"math/rand"
 )
 
 const syzTcRunScenarioName = "syz_tc_run_scenario"
@@ -22,7 +24,7 @@ type tcKindDef struct {
 	ClassPolicyType  string // syzkaller type for TCA_OPTIONS when used as class
 	Classful         bool   // if true, the class is a classful class (e.g. HTB)
 	Hierarchical     bool   // qdisc only: classes under this root qdisc may contain nested classes (e.g. HTB)
-	DirectInnerQdisc       bool   // if true, the qdisc has inner qdisc straight under the qdisc (e.g. TBF)
+	DirectInnerQdisc bool   // if true, the qdisc has inner qdisc straight under the qdisc (e.g. TBF)
 }
 
 // tcQdiscKindDefs: index = kind value for qdisc nodes. Update syz_tc_qdisc_kind_strs in executor when adding.
@@ -57,18 +59,41 @@ var tcQdiscKindDefs = []tcKindDef{
 	{Name: "skbprio", QdiscPolicyType: "int32", ClassPolicyType: "", Classful: false, Hierarchical: false, DirectInnerQdisc: false},
 	{Name: "taprio", QdiscPolicyType: "taprio_policy", ClassPolicyType: "", Classful: false, Hierarchical: false, DirectInnerQdisc: false},
 	{Name: "tbf", QdiscPolicyType: "tbf_policy", ClassPolicyType: "", Classful: false, Hierarchical: false, DirectInnerQdisc: true},
-	{Name: "atm", QdiscPolicyType: "", ClassPolicyType: "", Classful: false, Hierarchical: false, DirectInnerQdisc: false},       // no TCA_OPTIONS
+	{Name: "atm", QdiscPolicyType: "", ClassPolicyType: "", Classful: false, Hierarchical: false, DirectInnerQdisc: false},          // no TCA_OPTIONS
 	{Name: "drr", QdiscPolicyType: "", ClassPolicyType: "drr_policy", Classful: true, Hierarchical: false, DirectInnerQdisc: false}, // qdisc: no opts; class: drr_policy
-	{Name: "blackhole", QdiscPolicyType: "", ClassPolicyType: "", Classful: false, Hierarchical: false, DirectInnerQdisc: false}, // no TCA_OPTIONS
-	{Name: "clsact", QdiscPolicyType: "", ClassPolicyType: "", Classful: false, Hierarchical: false, DirectInnerQdisc: false},    // no TCA_OPTIONS
-	{Name: "pfifo_fast", QdiscPolicyType: "", ClassPolicyType: "", Classful: false, Hierarchical: false, DirectInnerQdisc: false}, // no TCA_OPTIONS
+	{Name: "blackhole", QdiscPolicyType: "", ClassPolicyType: "", Classful: false, Hierarchical: false, DirectInnerQdisc: false},    // no TCA_OPTIONS
+	{Name: "clsact", QdiscPolicyType: "", ClassPolicyType: "", Classful: false, Hierarchical: false, DirectInnerQdisc: false},       // no TCA_OPTIONS
+	{Name: "pfifo_fast", QdiscPolicyType: "", ClassPolicyType: "", Classful: false, Hierarchical: false, DirectInnerQdisc: false},   // no TCA_OPTIONS
 	{Name: "qfq", QdiscPolicyType: "", ClassPolicyType: "qfq_policy", Classful: true, Hierarchical: false, DirectInnerQdisc: false}, // qdisc: no opts; class: qfq_policy
-	{Name: "ingress", QdiscPolicyType: "", ClassPolicyType: "", Classful: false, Hierarchical: false, DirectInnerQdisc: false},   // no TCA_OPTIONS
-	{Name: "mq", QdiscPolicyType: "", ClassPolicyType: "", Classful: false, Hierarchical: false, DirectInnerQdisc: false},        // no TCA_OPTIONS
+	{Name: "ingress", QdiscPolicyType: "", ClassPolicyType: "", Classful: false, Hierarchical: false, DirectInnerQdisc: false},      // no TCA_OPTIONS
+	{Name: "mq", QdiscPolicyType: "", ClassPolicyType: "", Classful: false, Hierarchical: false, DirectInnerQdisc: false},           // no TCA_OPTIONS
 }
 
 // tcClassKindIndices: indices into tcQdiscKindDefs where ClassPolicyType != "" (valid class kinds).
 var tcClassKindIndices []uint64
+
+// tcNodeHeaderFieldIndices returns field indices for tc_node_header by name. ok=false if struct layout is unexpected.
+func tcNodeHeaderFieldIndices(st *StructType) (parentID, role, kind, dataOffset, dataLen int, ok bool) {
+	var do, dl int
+	var foundDo, foundDl bool
+	for i, f := range st.Fields {
+		switch f.Name {
+		case "parent_id":
+			parentID = i
+		case "role":
+			role = i
+		case "kind":
+			kind = i
+		case "data_offset":
+			do = i
+			foundDo = true
+		case "data_len":
+			dl = i
+			foundDl = true
+		}
+	}
+	return parentID, role, kind, do, dl, foundDo && foundDl
+}
 
 func init() {
 	for i := range tcQdiscKindDefs {
@@ -76,6 +101,263 @@ func init() {
 			tcClassKindIndices = append(tcClassKindIndices, uint64(i))
 		}
 	}
+}
+
+// GenerateTcRunScenarioCall produces a complete syz_tc_run_scenario call with topology + data blobs.
+// - Picks one qdisc kind; if classful: root + 3-5 classes (with optional inner qdiscs); else: root only.
+// - Each node gets a proper TCA_OPTIONS blob from policy descriptions.
+// - Timeline is empty.
+func GenerateTcRunScenarioCall(g *Gen, meta *Syscall) (*Call, []*Call) {
+	if meta.Name != syzTcRunScenarioName || len(meta.Args) != 8 {
+		return nil, nil
+	}
+	target := g.Target()
+	r := g.Rand()
+
+	// Pick one qdisc kind.
+	kindIdx := r.Intn(len(tcQdiscKindDefs))
+	def := tcQdiscKindDefs[kindIdx]
+	tcNodeHeaderType := target.TypeByName("tc_node_header")
+	if tcNodeHeaderType == nil {
+		return nil, nil
+	}
+	st, ok := tcNodeHeaderType.(*StructType)
+	if !ok || len(st.Fields) < 5 {
+		return nil, nil
+	}
+	pidx, ridx, kidx, oidx, lidx, ok := tcNodeHeaderFieldIndices(st)
+	if !ok {
+		return nil, nil
+	}
+
+	// Build topology: classful -> root + 3-5 classes; classless -> root only.
+	type nodeInfo struct {
+		parentID, role, kind uint64
+		blob                 []byte
+	}
+	var nodes []nodeInfo
+
+	// Root qdisc.
+	rootBlob, _ := GenerateTcBlobFromDescription(g, tcRoleQdisc, uint64(kindIdx))
+	if len(rootBlob) == 0 {
+		rootBlob = make([]byte, 8)
+		for i := range rootBlob {
+			rootBlob[i] = byte(r.Intn(256))
+		}
+	}
+	nodes = append(nodes, nodeInfo{parentID: 0, role: tcRoleQdisc, kind: uint64(kindIdx), blob: rootBlob})
+
+	if def.Classful {
+		numClasses := 3 + r.Intn(3) // 3-5 classes
+		for i := 0; i < numClasses; i++ {
+			parentID := uint64(0)
+			if def.Hierarchical && i > 0 {
+				parentID = uint64(r.Intn(i))
+			}
+			classBlob, ok := GenerateTcBlobFromDescription(g, tcRoleClass, uint64(kindIdx))
+			if !ok {
+				classBlob = make([]byte, 16)
+				for j := range classBlob {
+					classBlob[j] = byte(r.Intn(256))
+				}
+			}
+			nodes = append(nodes, nodeInfo{parentID: parentID, role: tcRoleClass, kind: uint64(kindIdx), blob: classBlob})
+
+			// Optional inner qdisc under class (if DirectInnerQdisc on some common inner type).
+			if def.Hierarchical && r.Intn(3) == 0 {
+				innerKind := r.Intn(len(tcQdiscKindDefs))
+				innerBlob, ok := GenerateTcBlobFromDescription(g, tcRoleQdisc, uint64(innerKind))
+				if !ok {
+					innerBlob = make([]byte, 8)
+					for j := range innerBlob {
+						innerBlob[j] = byte(r.Intn(256))
+					}
+				}
+				nodes = append(nodes, nodeInfo{parentID: uint64(len(nodes) - 1), role: tcRoleQdisc, kind: uint64(innerKind), blob: innerBlob})
+			}
+		}
+	}
+
+	// Build data_blob: concatenate all blobs, set data_offset/data_len per node.
+	var blobBytes []byte
+	topoInner := make([]Arg, len(nodes))
+	for i, n := range nodes {
+		offset := uint64(len(blobBytes))
+		blobBytes = append(blobBytes, n.blob...)
+		inner := make([]Arg, len(st.Fields))
+		for j := range st.Fields {
+			var v uint64
+			switch j {
+			case pidx:
+				v = n.parentID
+			case ridx:
+				v = n.role
+			case kidx:
+				v = n.kind
+			case oidx:
+				v = offset
+			case lidx:
+				v = uint64(len(n.blob))
+			default:
+				inner[j] = st.Fields[j].Type.DefaultArg(DirIn)
+				continue
+			}
+			inner[j] = MakeConstArg(st.Fields[j].Type, DirIn, v)
+		}
+		topoInner[i] = MakeGroupArg(st, DirIn, inner)
+	}
+
+	// Create topology array and ptr. Get array type from first arg (ptr[in, tc_topology]).
+	topoPtrType := meta.Args[0].Type.(*PtrType)
+	arrType, ok := topoPtrType.Elem.(*ArrayType)
+	if !ok {
+		return nil, nil
+	}
+	topoData := MakeGroupArg(arrType, DirIn, topoInner)
+
+	// Create data_blob: array[int8] or buffer (both supported by syz-lang).
+	dataBlobPtrType := meta.Args[2].Type.(*PtrType)
+	var dataBlobInner Arg
+	switch elem := dataBlobPtrType.Elem.(type) {
+	case *ArrayType:
+		blobInner := make([]Arg, len(blobBytes))
+		for i, b := range blobBytes {
+			blobInner[i] = MakeConstArg(elem.Elem, DirIn, uint64(b))
+		}
+		dataBlobInner = MakeGroupArg(elem, DirIn, blobInner)
+	case *BufferType:
+		dataBlobInner = MakeDataArg(elem, DirIn, blobBytes)
+	default:
+		return nil, nil
+	}
+
+	// Create empty timeline and timeline_blob.
+	timelinePtrType := meta.Args[4].Type.(*PtrType)
+	var timelineInner Arg
+	switch elem := timelinePtrType.Elem.(type) {
+	case *ArrayType:
+		timelineInner = MakeGroupArg(elem, DirIn, nil)
+	case *BufferType:
+		timelineInner = MakeDataArg(elem, DirIn, nil)
+	default:
+		return nil, nil
+	}
+
+	timelineBlobPtrType := meta.Args[6].Type.(*PtrType)
+	var timelineBlobInner Arg
+	switch elem := timelineBlobPtrType.Elem.(type) {
+	case *ArrayType:
+		timelineBlobInner = MakeGroupArg(elem, DirIn, nil)
+	case *BufferType:
+		timelineBlobInner = MakeDataArg(elem, DirIn, nil)
+	default:
+		return nil, nil
+	}
+
+	// Allocate pointers.
+	topoPtr, _ := g.Alloc(meta.Args[0].Type.(*PtrType), DirIn, topoData)
+	dataBlobPtr, _ := g.Alloc(dataBlobPtrType, DirIn, dataBlobInner)
+	timelinePtr, _ := g.Alloc(timelinePtrType, DirIn, timelineInner)
+	timelineBlobPtr, _ := g.Alloc(timelineBlobPtrType, DirIn, timelineBlobInner)
+
+	topoCnt := MakeConstArg(meta.Args[1].Type, DirIn, uint64(len(nodes)))
+	blobLen := MakeConstArg(meta.Args[3].Type, DirIn, uint64(len(blobBytes)))
+	timeCnt := MakeConstArg(meta.Args[5].Type, DirIn, 0)
+	timelineLen := MakeConstArg(meta.Args[7].Type, DirIn, 0)
+
+	c := MakeCall(meta, []Arg{
+		topoPtr, topoCnt, dataBlobPtr, blobLen,
+		timelinePtr, timeCnt, timelineBlobPtr, timelineLen,
+	})
+	return c, nil
+}
+
+// GenerateTcTopology builds a valid TC topology for initial program generation.
+// Uses the same parent/role/kind rules as tcAppendNode. All nodes get data_offset=0, data_len=0.
+func GenerateTcTopology(_ *Target, r *rand.Rand, arrType *ArrayType) Arg {
+	elemType := arrType.Elem
+	tcNodeHeaderType, ok := elemType.(*StructType)
+	if !ok || len(tcNodeHeaderType.Fields) != 5 {
+		return arrType.DefaultArg(DirIn)
+	}
+	numNodes := 1 + r.Intn(5) // 1 to 5 nodes
+	if numNodes < 1 {
+		numNodes = 1
+	}
+	// Simulate tcAppendNode logic to build valid topology.
+	type nodeData struct {
+		parentID, role, kind uint64
+	}
+	nodes := make([]nodeData, numNodes)
+	for i := 0; i < numNodes; i++ {
+		parentID := int64(0)
+		if i > 0 {
+			parentID = int64(r.Intn(i))
+		}
+		parentRole := nodes[parentID].role
+		parentKind := nodes[parentID].kind
+
+		var allowedRoles []uint64
+		if parentRole == tcRoleClass {
+			allowedRoles = append(allowedRoles, tcRoleQdisc)
+			rootKind := uint64(0)
+			for j := int(parentID); j >= 0; j = int(nodes[j].parentID) {
+				if nodes[j].role == tcRoleQdisc {
+					rootKind = nodes[j].kind
+					break
+				}
+			}
+			if rootKind < uint64(len(tcQdiscKindDefs)) && tcQdiscKindDefs[rootKind].Hierarchical {
+				allowedRoles = append(allowedRoles, tcRoleClass)
+			}
+		} else {
+			if parentKind < uint64(len(tcQdiscKindDefs)) {
+				def := tcQdiscKindDefs[parentKind]
+				if def.Classful {
+					allowedRoles = append(allowedRoles, tcRoleClass)
+				}
+				if def.DirectInnerQdisc {
+					allowedRoles = append(allowedRoles, tcRoleQdisc)
+				}
+			}
+			if len(allowedRoles) == 0 {
+				allowedRoles = []uint64{tcRoleQdisc}
+			}
+		}
+		newRole := allowedRoles[r.Intn(len(allowedRoles))]
+
+		kindVal := uint64(0)
+		if newRole == tcRoleQdisc && len(tcQdiscKindDefs) > 0 {
+			kindVal = uint64(r.Intn(len(tcQdiscKindDefs)))
+		} else if newRole == tcRoleClass {
+			rootKind := uint64(0)
+			for j := int(parentID); j >= 0; j = int(nodes[j].parentID) {
+				if nodes[j].role == tcRoleQdisc {
+					rootKind = nodes[j].kind
+					break
+				}
+			}
+			if rootKind < uint64(len(tcQdiscKindDefs)) {
+				kindVal = rootKind
+			} else if len(tcClassKindIndices) > 0 {
+				kindVal = tcClassKindIndices[r.Intn(len(tcClassKindIndices))]
+			}
+		}
+
+		nodes[i] = nodeData{parentID: uint64(parentID), role: newRole, kind: kindVal}
+	}
+
+	inner := make([]Arg, numNodes)
+	for i, nd := range nodes {
+		inner[i] = MakeGroupArg(tcNodeHeaderType, DirIn, []Arg{
+			MakeConstArg(tcNodeHeaderType.Fields[0].Type, DirIn, nd.parentID),
+			MakeConstArg(tcNodeHeaderType.Fields[1].Type, DirIn, nd.role),
+			MakeConstArg(tcNodeHeaderType.Fields[2].Type, DirIn, nd.kind),
+			MakeConstArg(tcNodeHeaderType.Fields[3].Type, DirIn, 0),
+			MakeConstArg(tcNodeHeaderType.Fields[4].Type, DirIn, 0),
+		})
+	}
+	return MakeGroupArg(arrType, DirIn, inner)
 }
 
 const tcBlobMaxFromDesc = 512
@@ -136,6 +418,11 @@ func serializeArgRec(buf *bytes.Buffer, arg Arg) bool {
 // tcGenerateBlobFromDescription generates the TCA_OPTIONS blob from the (role, kind)-specific policy type.
 // kind is always the index into tcQdiscKindDefs.
 func (ctx *mutator) tcGenerateBlobFromDescription(role, kind uint64) ([]byte, bool) {
+	return GenerateTcBlobFromDescription(&Gen{ctx.r, newState(ctx.p.Target, ctx.ct, ctx.corpus)}, role, kind)
+}
+
+// GenerateTcBlobFromDescription is a standalone helper for generating TCA_OPTIONS blobs (used by custom call generator).
+func GenerateTcBlobFromDescription(g *Gen, role, kind uint64) ([]byte, bool) {
 	if kind >= uint64(len(tcQdiscKindDefs)) {
 		return nil, false
 	}
@@ -149,16 +436,19 @@ func (ctx *mutator) tcGenerateBlobFromDescription(role, kind uint64) ([]byte, bo
 	if policyTypeName == "" {
 		return nil, false
 	}
-	typ := ctx.p.Target.TypeByName(policyTypeName)
+	typ := g.Target().TypeByName(policyTypeName)
 	if typ == nil {
 		return nil, false
 	}
-	s := newState(ctx.p.Target, ctx.ct, ctx.corpus)
 	var calls []*Call
-	gen := &Gen{ctx.r, s}
-	arg := gen.GenerateArg(typ, DirIn, &calls)
+	arg := g.GenerateArg(typ, DirIn, &calls)
 	if arg == nil {
 		return nil, false
+	}
+	if debug {
+		for _, line := range FormatArg(arg, policyTypeName) {
+			fmt.Println(line)
+		}
 	}
 	blob := serializeArgToBytes(arg)
 	if len(blob) == 0 || len(blob) > tcBlobMaxFromDesc {
@@ -295,7 +585,7 @@ func (ctx *mutator) tcAppendNode(tc *tcCallArgs, topoArr *GroupArg, dataArg *Dat
 	}
 	elemType := arrType.Elem
 	tcNodeHeaderType, ok := elemType.(*StructType)
-	if !ok || len(tcNodeHeaderType.Fields) != 5 {
+	if !ok || len(tcNodeHeaderType.Fields) < 5 {
 		return false
 	}
 	currentLen := len(topoArr.Inner)
@@ -371,22 +661,27 @@ func (ctx *mutator) tcAppendNode(tc *tcCallArgs, topoArr *GroupArg, dataArg *Dat
 	appendLen := len(newBlob)
 
 	// Build new node: parent_id, role, kind, data_offset, data_len
+	pidx, ridx, kidx, oidx, lidx, ok := tcNodeHeaderFieldIndices(tcNodeHeaderType)
+	if !ok {
+		return false
+	}
 	inner := make([]Arg, len(tcNodeHeaderType.Fields))
 	for i, f := range tcNodeHeaderType.Fields {
 		var v uint64
 		switch i {
-		case 0:
+		case pidx:
 			v = uint64(parentID)
-		case 1:
+		case ridx:
 			v = newRole
-		case 2:
+		case kidx:
 			v = kindVal
-		case 3:
+		case oidx:
 			v = dataOffset
-		case 4:
+		case lidx:
 			v = uint64(appendLen)
 		default:
-			v = 0
+			inner[i] = f.Type.DefaultArg(DirIn)
+			continue
 		}
 		inner[i] = MakeConstArg(f.Type, DirIn, v)
 	}
