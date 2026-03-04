@@ -548,7 +548,8 @@ static long syz_tc_run_scenario(volatile long a0, volatile long a1, volatile lon
 		netlink_attr(&nlmsg, TCA_KIND, kind_str, (int)strlen(kind_str) + 1);
 		if (dlen > 0) {
 			netlink_nest(&nlmsg, TCA_OPTIONS);
-			netlink_attr(&nlmsg, 0, opts, (int)dlen);
+			memcpy(nlmsg.pos, opts, (int)dlen);
+			nlmsg.pos += NLA_ALIGN(dlen);
 			netlink_done(&nlmsg);
 		}
 		/* Use dofail=false so netlink errors (e.g. EINVAL) don't SYZFAIL during fuzzing. */
@@ -586,7 +587,8 @@ static long syz_tc_run_scenario(volatile long a0, volatile long a1, volatile lon
 			tcm.tcm_parent = TC_H_ROOT;
 			netlink_init(&nlmsg, RTM_NEWQDISC, NLM_F_REQUEST | NLM_F_ACK | NLM_F_REPLACE, &tcm, sizeof(tcm));
 			netlink_nest(&nlmsg, TCA_OPTIONS);
-			netlink_attr(&nlmsg, 0, timeline_blob + noff, (int)nlen);
+			memcpy(nlmsg.pos, timeline_blob + noff, (int)nlen);
+			nlmsg.pos += NLA_ALIGN(nlen);
 			netlink_done(&nlmsg);
 			if (netlink_send_ext(&nlmsg, sock, 0, NULL, false) < 0)
 				debug("syz_tc_run_scenario: update node %d failed: %s\n", op->target_id, strerror(errno));
