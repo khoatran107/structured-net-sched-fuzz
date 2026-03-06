@@ -504,6 +504,11 @@ func (p *Prog) sanitizeFix() {
 	if err := p.sanitize(true); err != nil {
 		panic(err)
 	}
+	for _, c := range p.Calls {
+		if c.Meta.Name == syzTcRunScenarioName {
+			EnsureMinimalTimeline(p.Target, c)
+		}
+	}
 }
 
 // FormatArg returns a string slice representation of an argument with one

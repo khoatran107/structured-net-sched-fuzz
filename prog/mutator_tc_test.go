@@ -98,8 +98,48 @@ func TestGenerateTcRunScenarioCall(t *testing.T) {
 		t.Log("warning: blob_len is 0 but topology has nodes - root may have empty blob")
 	}
 	t.Logf("generated %d nodes, blob_len=%d", len(topoArr.Inner), tc.blobLen.Val)
+	if tc.timeCnt.Val == 0 {
+		t.Fatal("timeline should have at least 1 action")
+	}
 	p := &Prog{Target: target, Calls: []*Call{c}}
 	t.Logf("generated call:\n%s", string(p.SerializeVerbose()))
+}
+
+// TestEnsureMinimalTimeline verifies that EnsureMinimalTimeline fixes empty timeline from generateArgs fallback.
+func TestEnsureMinimalTimeline(t *testing.T) {
+	target := InitTargetTest(t, "linux", "amd64")
+	meta := target.SyscallMap["syz_tc_run_scenario"]
+	if meta == nil {
+		t.Skip("syz_tc_run_scenario not found")
+	}
+	// Create a call via generateArgs (simulate CustomCallGenerator returning nil).
+	// We temporarily clear CustomCallGenerators so generateParticularCallUnsafe uses generateArgs.
+	orig := target.CustomCallGenerators
+	target.CustomCallGenerators = nil
+	defer func() { target.CustomCallGenerators = orig }()
+
+	rs := rand.NewSource(42)
+	r := newRand(target, rs)
+	s := newState(target, target.DefaultChoiceTable(), nil)
+	calls := r.generateParticularCallUnsafe(s, meta)
+	if len(calls) == 0 {
+		t.Fatal("expected at least one call")
+	}
+	c := calls[len(calls)-1]
+	if c.Meta.Name != syzTcRunScenarioName {
+		t.Fatalf("expected syz_tc_run_scenario, got %s", c.Meta.Name)
+	}
+	tc := getTCArgs(c)
+	if tc == nil {
+		t.Fatal("getTCArgs failed")
+	}
+	if tc.timeCnt.Val == 0 {
+		t.Error("EnsureMinimalTimeline should have fixed empty timeline (time_cnt=0)")
+	}
+	timelineArr, ok := tc.timeline.Res.(*GroupArg)
+	if !ok || len(timelineArr.Inner) == 0 {
+		t.Error("timeline should have at least 1 act_traffic after EnsureMinimalTimeline")
+	}
 }
 
 // Example-style output for manual inspection. Run: go test -v -run TestTcGenerateBlobFromDescription/htb

@@ -185,6 +185,12 @@ func GenerateTcRunScenarioCall(g *Gen, meta *Syscall) (*Call, []*Call) {
 		offset := uint64(len(blobBytes))
 		blobBytes = append(blobBytes, n.blob...)
 		inner := make([]Arg, len(st.Fields))
+		// Put offset in the first of (data_offset, data_len) and len in the second, by struct field order.
+		// The compiler may place data_len before data_offset; we must output (offset, len) for the executor.
+		offsetIdx, lenIdx := oidx, lidx
+		if lidx < oidx {
+			offsetIdx, lenIdx = lidx, oidx
+		}
 		for j := range st.Fields {
 			var v uint64
 			switch j {
@@ -194,9 +200,9 @@ func GenerateTcRunScenarioCall(g *Gen, meta *Syscall) (*Call, []*Call) {
 				v = n.role
 			case kidx:
 				v = n.kind
-			case oidx:
+			case offsetIdx:
 				v = offset
-			case lidx:
+			case lenIdx:
 				v = uint64(len(n.blob))
 			default:
 				inner[j] = st.Fields[j].Type.DefaultArg(DirIn)
@@ -231,14 +237,48 @@ func GenerateTcRunScenarioCall(g *Gen, meta *Syscall) (*Call, []*Call) {
 		return nil, nil
 	}
 
-	// Create empty timeline and timeline_blob.
+	// Create timeline with tc_op_traffic actions (act_traffic only for now).
 	timelinePtrType := meta.Args[4].Type.(*PtrType)
 	var timelineInner Arg
+	var numTimelineActions int
 	switch elem := timelinePtrType.Elem.(type) {
 	case *ArrayType:
-		timelineInner = MakeGroupArg(elem, DirIn, nil)
+		unionType, ok := elem.Elem.(*UnionType)
+		if !ok || len(unionType.Fields) < 1 {
+			return nil, nil
+		}
+		trafficOpt := unionType.Fields[0]
+		trafficStruct, ok := trafficOpt.Type.(*StructType)
+		if !ok || len(trafficStruct.Fields) < 3 {
+			return nil, nil
+		}
+		numTimelineActions = 1 + r.Intn(4) // 1-5 act_traffic entries
+		timelineActions := make([]Arg, numTimelineActions)
+		for i := 0; i < numTimelineActions; i++ {
+			targetID := uint64(0)
+			if len(nodes) > 0 {
+				targetID = uint64(r.Intn(len(nodes)))
+			}
+			inner := make([]Arg, len(trafficStruct.Fields))
+			for j, f := range trafficStruct.Fields {
+				switch f.Name {
+				case "target_id":
+					inner[j] = MakeConstArg(f.Type, DirIn, targetID)
+				case "packet_len":
+					inner[j] = MakeConstArg(f.Type, DirIn, uint64(r.Intn(1500)+1))
+				case "priority":
+					inner[j] = MakeConstArg(f.Type, DirIn, uint64(r.Intn(8)))
+				default:
+					inner[j] = f.Type.DefaultArg(DirIn)
+				}
+			}
+			optArg := MakeGroupArg(trafficStruct, DirIn, inner)
+			timelineActions[i] = MakeUnionArg(unionType, DirIn, optArg, 0) // 0 = act_traffic
+		}
+		timelineInner = MakeGroupArg(elem, DirIn, timelineActions)
 	case *BufferType:
-		timelineInner = MakeDataArg(elem, DirIn, nil)
+		// BufferType produces empty timeline; return nil to fall back to generateArgs + EnsureMinimalTimeline.
+		return nil, nil
 	default:
 		return nil, nil
 	}
@@ -262,7 +302,7 @@ func GenerateTcRunScenarioCall(g *Gen, meta *Syscall) (*Call, []*Call) {
 
 	topoCnt := MakeConstArg(meta.Args[1].Type, DirIn, uint64(len(nodes)))
 	blobLen := MakeConstArg(meta.Args[3].Type, DirIn, uint64(len(blobBytes)))
-	timeCnt := MakeConstArg(meta.Args[5].Type, DirIn, 0)
+	timeCnt := MakeConstArg(meta.Args[5].Type, DirIn, uint64(numTimelineActions))
 	timelineLen := MakeConstArg(meta.Args[7].Type, DirIn, 0)
 
 	c := MakeCall(meta, []Arg{
@@ -457,6 +497,22 @@ func GenerateTcBlobFromDescription(g *Gen, role, kind uint64) ([]byte, bool) {
 	return blob, true
 }
 
+// TCProgHasTimeline returns true if every syz_tc_run_scenario call in p
+// has at least one timeline action (time_cnt > 0).
+// Returns true for programs that contain no TC calls at all.
+func TCProgHasTimeline(p *Prog) bool {
+	for _, c := range p.Calls {
+		if c.Meta.Name != syzTcRunScenarioName || len(c.Args) != 8 {
+			continue
+		}
+		timeCnt, ok := c.Args[5].(*ConstArg)
+		if !ok || timeCnt.Val == 0 {
+			return false
+		}
+	}
+	return true
+}
+
 // findTCCalls returns indices of all syz_tc_run_scenario calls in p.
 func findTCCalls(p *Prog) []int {
 	var out []int
@@ -478,6 +534,104 @@ type tcCallArgs struct {
 	timeCnt      *ConstArg
 	timelineBlob *PointerArg
 	timelineLen  *ConstArg
+}
+
+// EnsureMinimalTimeline ensures syz_tc_run_scenario has at least one act_traffic in timeline.
+// Handles both empty arrays and NULL pointers (special pointers where Res == nil).
+// Returns true if the call was modified.
+func EnsureMinimalTimeline(target *Target, c *Call) bool {
+	if c.Meta.Name != syzTcRunScenarioName || len(c.Args) != 8 {
+		return false
+	}
+
+	// Resolve the timeline array type from the syscall definition.
+	timelinePtrType, ok := c.Meta.Args[4].Type.(*PtrType)
+	if !ok {
+		return false
+	}
+	arrType, ok := timelinePtrType.Elem.(*ArrayType)
+	if !ok {
+		return false
+	}
+	unionType, ok := arrType.Elem.(*UnionType)
+	if !ok || len(unionType.Fields) < 1 {
+		return false
+	}
+	trafficOpt := unionType.Fields[0]
+	trafficStruct, ok := trafficOpt.Type.(*StructType)
+	if !ok || len(trafficStruct.Fields) < 3 {
+		return false
+	}
+
+	// Also fix timeline_blob if it's a NULL pointer.
+	timelineBlobPtrType, ok := c.Meta.Args[6].Type.(*PtrType)
+	if ok {
+		if tbPtr, ok := c.Args[6].(*PointerArg); ok && tbPtr.Res == nil {
+			var blobInner Arg
+			switch elem := timelineBlobPtrType.Elem.(type) {
+			case *ArrayType:
+				blobInner = MakeGroupArg(elem, DirIn, nil)
+			case *BufferType:
+				blobInner = MakeDataArg(elem, DirIn, nil)
+			default:
+				blobInner = timelineBlobPtrType.Elem.DefaultArg(DirIn)
+			}
+			c.Args[6] = MakePointerArg(timelineBlobPtrType, DirIn, 0, blobInner)
+		}
+	}
+
+	// Check existing timeline pointer.
+	timeline, ok := c.Args[4].(*PointerArg)
+	if !ok {
+		return false
+	}
+
+	needsAction := false
+	if timeline.Res == nil {
+		// NULL pointer — create a fresh array with one action.
+		needsAction = true
+	} else if timelineArr, ok := timeline.Res.(*GroupArg); ok && len(timelineArr.Inner) == 0 {
+		// Valid pointer but empty array — add one action.
+		needsAction = true
+	}
+
+	if !needsAction {
+		return false
+	}
+
+	action := makeTrafficAction(trafficStruct, unionType)
+
+	if timeline.Res == nil {
+		// Replace NULL pointer with a proper pointer to an array containing one action.
+		timelineInner := MakeGroupArg(arrType, DirIn, []Arg{action})
+		c.Args[4] = MakePointerArg(timelinePtrType, DirIn, 0, timelineInner)
+	} else if timelineArr, ok := timeline.Res.(*GroupArg); ok {
+		timelineArr.Inner = append(timelineArr.Inner, action)
+	}
+
+	if timeCnt, ok := c.Args[5].(*ConstArg); ok {
+		timeCnt.Val = 1
+	}
+	target.assignSizesCall(c)
+	return true
+}
+
+func makeTrafficAction(trafficStruct *StructType, unionType *UnionType) Arg {
+	inner := make([]Arg, len(trafficStruct.Fields))
+	for j, f := range trafficStruct.Fields {
+		switch f.Name {
+		case "target_id":
+			inner[j] = MakeConstArg(f.Type, DirIn, 0)
+		case "packet_len":
+			inner[j] = MakeConstArg(f.Type, DirIn, 1)
+		case "priority":
+			inner[j] = MakeConstArg(f.Type, DirIn, 0)
+		default:
+			inner[j] = f.Type.DefaultArg(DirIn)
+		}
+	}
+	optArg := MakeGroupArg(trafficStruct, DirIn, inner)
+	return MakeUnionArg(unionType, DirIn, optArg, 0)
 }
 
 // getTCArgs validates c is syz_tc_run_scenario with 8 args and returns them. Returns nil if structure is wrong.
@@ -665,6 +819,10 @@ func (ctx *mutator) tcAppendNode(tc *tcCallArgs, topoArr *GroupArg, dataArg *Dat
 	if !ok {
 		return false
 	}
+	offsetIdx, lenIdx := oidx, lidx
+	if lidx < oidx {
+		offsetIdx, lenIdx = lidx, oidx
+	}
 	inner := make([]Arg, len(tcNodeHeaderType.Fields))
 	for i, f := range tcNodeHeaderType.Fields {
 		var v uint64
@@ -675,9 +833,9 @@ func (ctx *mutator) tcAppendNode(tc *tcCallArgs, topoArr *GroupArg, dataArg *Dat
 			v = newRole
 		case kidx:
 			v = kindVal
-		case oidx:
+		case offsetIdx:
 			v = dataOffset
-		case lidx:
+		case lenIdx:
 			v = uint64(appendLen)
 		default:
 			inner[i] = f.Type.DefaultArg(DirIn)
@@ -700,15 +858,31 @@ func (ctx *mutator) tcBitflipDataBlob(tc *tcCallArgs, topoArr *GroupArg, dataArg
 	if blobLen == 0 {
 		return false
 	}
+	arrType, ok := topoArr.Type().(*ArrayType)
+	if !ok {
+		return false
+	}
+	st, ok := arrType.Elem.(*StructType)
+	if !ok {
+		return false
+	}
+	_, _, _, oidx, lidx, ok := tcNodeHeaderFieldIndices(st)
+	if !ok {
+		return false
+	}
+	offsetIdx, lenIdx := oidx, lidx
+	if lidx < oidx {
+		offsetIdx, lenIdx = lidx, oidx
+	}
 	type region struct{ start, end uint64 }
 	var regions []region
 	for _, n := range topoArr.Inner {
 		ga, ok := n.(*GroupArg)
-		if !ok || len(ga.Inner) < 5 {
+		if !ok || len(ga.Inner) <= lenIdx {
 			continue
 		}
-		offArg, ok0 := ga.Inner[3].(*ConstArg)
-		lenArg, ok1 := ga.Inner[4].(*ConstArg)
+		offArg, ok0 := ga.Inner[offsetIdx].(*ConstArg)
+		lenArg, ok1 := ga.Inner[lenIdx].(*ConstArg)
 		if !ok0 || !ok1 {
 			continue
 		}
@@ -807,10 +981,11 @@ func (ctx *mutator) fuzzTCAction(callIdx int) bool {
 	r := ctx.r
 
 	timelineArr, tok := tc.timeline.Res.(*GroupArg)
-	blobArg, blobOk := tc.timelineBlob.Res.(*DataArg)
-	if !tok || !blobOk {
+	if !tok {
 		return false
 	}
+	// timelineBlob can be DataArg (buffer) or GroupArg (array[int8]); act_update needs DataArg.
+	blobArg, blobOk := tc.timelineBlob.Res.(*DataArg)
 
 	timelineType, ok := timelineArr.Type().(*ArrayType)
 	if !ok {
@@ -829,30 +1004,8 @@ func (ctx *mutator) fuzzTCAction(callIdx int) bool {
 		return false
 	}
 
-	if r.Intn(2) == 0 {
-		// Append act_traffic: target_id, packet_len, priority.
-		targetID := uint64(0)
-		if n := len(tc.topology.Res.(*GroupArg).Inner); n > 0 {
-			targetID = uint64(r.Intn(n))
-		}
-		inner := make([]Arg, len(trafficStruct.Fields))
-		for i, f := range trafficStruct.Fields {
-			switch i {
-			case 0:
-				inner[i] = MakeConstArg(f.Type, DirIn, targetID)
-			case 1:
-				inner[i] = MakeConstArg(f.Type, DirIn, uint64(r.Intn(1500)+1))
-			case 2:
-				inner[i] = MakeConstArg(f.Type, DirIn, uint64(r.Intn(8)))
-			default:
-				inner[i] = MakeConstArg(f.Type, DirIn, 0)
-			}
-		}
-		optArg := MakeGroupArg(trafficStruct, DirIn, inner)
-		unionArg := MakeUnionArg(unionType, DirIn, optArg, 0)
-		timelineArr.Inner = append(timelineArr.Inner, unionArg)
-	} else {
-		// Append act_update: target_id, new_offset, new_len; append bytes to timeline_blob.
+	doActUpdate := blobOk && r.Intn(2) == 1
+	if doActUpdate {
 		targetID := uint64(0)
 		if n := len(tc.topology.Res.(*GroupArg).Inner); n > 0 {
 			targetID = uint64(r.Intn(n))
@@ -867,19 +1020,40 @@ func (ctx *mutator) fuzzTCAction(callIdx int) bool {
 		tc.timelineLen.Val = uint64(len(blobArg.Data()))
 		inner := make([]Arg, len(updateStruct.Fields))
 		for i, f := range updateStruct.Fields {
-			switch i {
-			case 0:
+			switch f.Name {
+			case "target_id":
 				inner[i] = MakeConstArg(f.Type, DirIn, targetID)
-			case 1:
+			case "new_offset":
 				inner[i] = MakeConstArg(f.Type, DirIn, newOffset)
-			case 2:
+			case "new_len":
 				inner[i] = MakeConstArg(f.Type, DirIn, newLen)
 			default:
-				inner[i] = MakeConstArg(f.Type, DirIn, 0)
+				inner[i] = f.Type.DefaultArg(DirIn)
 			}
 		}
 		optArg := MakeGroupArg(updateStruct, DirIn, inner)
 		unionArg := MakeUnionArg(unionType, DirIn, optArg, 1)
+		timelineArr.Inner = append(timelineArr.Inner, unionArg)
+	} else {
+		targetID := uint64(0)
+		if n := len(tc.topology.Res.(*GroupArg).Inner); n > 0 {
+			targetID = uint64(r.Intn(n))
+		}
+		inner := make([]Arg, len(trafficStruct.Fields))
+		for i, f := range trafficStruct.Fields {
+			switch f.Name {
+			case "target_id":
+				inner[i] = MakeConstArg(f.Type, DirIn, targetID)
+			case "packet_len":
+				inner[i] = MakeConstArg(f.Type, DirIn, uint64(r.Intn(1500)+1))
+			case "priority":
+				inner[i] = MakeConstArg(f.Type, DirIn, uint64(r.Intn(8)))
+			default:
+				inner[i] = f.Type.DefaultArg(DirIn)
+			}
+		}
+		optArg := MakeGroupArg(trafficStruct, DirIn, inner)
+		unionArg := MakeUnionArg(unionType, DirIn, optArg, 0)
 		timelineArr.Inner = append(timelineArr.Inner, unionArg)
 	}
 	tc.timeCnt.Val = uint64(len(timelineArr.Inner))
@@ -901,8 +1075,10 @@ func (ctx *mutator) mutateTC() bool {
 		}
 	}
 	callIdx := idxs[ctx.r.Intn(len(idxs))]
-	if ctx.r.Intn(2) == 0 {
-		return ctx.fuzzTCStructure(callIdx)
-	}
+	// if ctx.r.Intn(2) == 0 {
+	// 	// fmt.Println("TC mutate: structure")
+	// 	return ctx.fuzzTCStructure(callIdx)
+	// }
+	// fmt.Println("TC mutate: action")
 	return ctx.fuzzTCAction(callIdx)
 }

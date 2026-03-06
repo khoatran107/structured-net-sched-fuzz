@@ -60,7 +60,6 @@ func (p *Prog) MutateWithOpts(rs rand.Source, ncalls int, ct *ChoiceTable, noMut
 	if p.isUnsafe {
 		panic("mutation of unsafe programs is not supposed to be done")
 	}
-	totalWeight := opts.weight()
 	r := newRand(p.Target, rs)
 	ncalls = max(ncalls, len(p.Calls))
 	ctx := &mutator{
@@ -73,33 +72,7 @@ func (p *Prog) MutateWithOpts(rs rand.Source, ncalls int, ct *ChoiceTable, noMut
 		opts:     opts,
 	}
 	for stop, ok := false, false; !stop; stop = ok && len(p.Calls) != 0 && r.oneOf(opts.ExpectedIterations) {
-		val := r.Intn(totalWeight)
-		val -= opts.SquashWeight
-		if val < 0 {
-			ok = ctx.squashAny()
-			continue
-		}
-		val -= opts.SpliceWeight
-		if val < 0 {
-			ok = ctx.splice()
-			continue
-		}
-		val -= opts.InsertWeight
-		if val < 0 {
-			ok = ctx.insertCall()
-			continue
-		}
-		val -= opts.MutateArgWeight
-		if val < 0 {
-			ok = ctx.mutateArg()
-			continue
-		}
-		val -= opts.TCMutateWeight
-		if val < 0 {
-			ok = ctx.mutateTC()
-			continue
-		}
-		ok = ctx.removeCall()
+		ok = ctx.mutateTC()
 	}
 	p.sanitizeFix()
 	p.debugValidate()
@@ -245,7 +218,7 @@ func (ctx *mutator) mutateArg() bool {
 	updateSizes := true
 	for stop, ok := false, false; !stop; stop = ok && r.oneOf(ctx.opts.MutateArgCount) {
 		ok = true
-		ma := &mutationArgs{target: p.Target, ignoreLengths: c.Meta.Attrs.KFuzzTest}
+		ma := &mutationArgs{target: p.Target, ignoreLengths: c.Meta.Attrs.KFuzzTest, call: c}
 		ForeachArg(c, ma.collectArg)
 		if len(ma.args) == 0 {
 			return false
@@ -581,6 +554,7 @@ type mutationArgs struct {
 	target        *Target
 	ignoreSpecial bool
 	ignoreLengths bool
+	call          *Call // if set, used to skip syz_tc_run_scenario timeline args (4-7)
 	prioSum       float64
 	args          []mutationArg
 	argsBuffer    [16]mutationArg
@@ -601,6 +575,22 @@ const (
 func (ma *mutationArgs) collectArg(arg Arg, ctx *ArgCtx) {
 	ignoreSpecial := ma.ignoreSpecial
 	ma.ignoreSpecial = false
+
+	// Exclude syz_tc_run_scenario timeline args (4-7) from mutateArg; only mutateTC (fuzzTCAction) should mutate them.
+	if ma.call != nil && ma.call.Meta.Name == syzTcRunScenarioName && len(ma.call.Args) >= 8 {
+		for i := 4; i <= 7; i++ {
+			if arg == ma.call.Args[i] {
+				return
+			}
+		}
+		if ctx.Base != nil {
+			for i := 4; i <= 7; i += 2 { // timeline ptr (4), timeline_blob ptr (6)
+				if ctx.Base == ma.call.Args[i] {
+					return
+				}
+			}
+		}
+	}
 
 	typ := arg.Type()
 	prio, stopRecursion := typ.getMutationPrio(ma.target, arg, ignoreSpecial, ma.ignoreLengths)

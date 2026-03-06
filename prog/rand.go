@@ -633,6 +633,9 @@ func (r *randGen) generateParticularCallUnsafe(s *state, meta *Syscall) (calls [
 			g := &Gen{r, s}
 			c, moreCalls := gen(g, meta)
 			if c != nil {
+				if c.Meta.Name == syzTcRunScenarioName {
+					EnsureMinimalTimeline(r.target, c)
+				}
 				moreCalls2, _ := r.patchConditionalFields(c, s)
 				r.target.assignSizesCall(c)
 				return append(append(moreCalls, moreCalls2...), c)
@@ -651,6 +654,9 @@ func (r *randGen) generateParticularCallUnsafe(s *state, meta *Syscall) (calls [
 		}()
 	}
 	c.Args, calls = r.generateArgs(s, meta.Args, DirIn)
+	if c.Meta.Name == syzTcRunScenarioName {
+		EnsureMinimalTimeline(r.target, c)
+	}
 	moreCalls, _ := r.patchConditionalFields(c, s)
 	r.target.assignSizesCall(c)
 	return append(append(calls, moreCalls...), c)
