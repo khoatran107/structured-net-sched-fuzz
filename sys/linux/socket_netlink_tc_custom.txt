@@ -24,8 +24,8 @@ tc_node_header {
 # -----------------------------------------------------------------------------
 tc_op_traffic {
 	target_id	int8
-	packet_len	int16
-	priority	int32
+	packet_num	int8[1:4]
+	packet_len	int16[1:1500]
 }
 
 tc_op_update {

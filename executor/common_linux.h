@@ -344,12 +344,11 @@ struct syz_tc_node_header {
 	int32_t data_len;
 } __attribute__((packed));
 
-/* tc_op_traffic: target_id int8, packet_len int16, priority int32 */
+/* tc_op_traffic: target_id int8, packet_num int8, packet_len int16 */
 struct syz_tc_op_traffic {
 	int8_t target_id;
-	int8_t _pad1;
+	int8_t packet_num;
 	int16_t packet_len;
-	int32_t priority;
 } __attribute__((packed));
 
 /* tc_op_update: target_id int8, new_offset int32, new_len int32 */
@@ -566,8 +565,38 @@ static long syz_tc_run_scenario(volatile long a0, volatile long a1, volatile lon
 		if (tag == SYZ_TC_ACT_TRAFFIC) {
 			const struct syz_tc_op_traffic* op = (const struct syz_tc_op_traffic*)p;
 			p += sizeof(struct syz_tc_op_traffic);
-			/* Optional: inject packet via tunfd if available (e.g. syz_emit_ethernet path). */
-			(void)op;
+			int pkt_len = op->packet_len;
+			if (pkt_len <= 0)
+				pkt_len = 64;
+			if (pkt_len > 1500)
+				pkt_len = 1500;
+			int pkt_num = op->packet_num;
+			if (pkt_num <= 0)
+				pkt_num = 1;
+			if (pkt_num > 4)
+				pkt_num = 4;
+			int pkt_sock = socket(AF_INET, SOCK_RAW, IPPROTO_RAW);
+			if (pkt_sock >= 0) {
+				struct ifreq ifr;
+				memset(&ifr, 0, sizeof(ifr));
+				strncpy(ifr.ifr_name, "lo", IFNAMSIZ);
+				setsockopt(pkt_sock, SOL_SOCKET, SO_BINDTODEVICE, ifr.ifr_name, IFNAMSIZ);
+				if ((unsigned int)op->target_id < topo_cnt) {
+					int prio = (int)handle_map[(unsigned int)op->target_id];
+					if (prio > 0)
+						setsockopt(pkt_sock, SOL_SOCKET, SO_PRIORITY, &prio, sizeof(prio));
+				}
+				struct sockaddr_in dst;
+				memset(&dst, 0, sizeof(dst));
+				dst.sin_family = AF_INET;
+				dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+				char pkt[1500];
+				for (int pi = 0; pi < pkt_num; pi++) {
+					memset(pkt, pi + 1, pkt_len);
+					sendto(pkt_sock, pkt, pkt_len, 0, (struct sockaddr*)&dst, sizeof(dst));
+				}
+				close(pkt_sock);
+			}
 		} else if (tag == SYZ_TC_ACT_UPDATE) {
 			const struct syz_tc_op_update* op = (const struct syz_tc_op_update*)p;
 			p += sizeof(struct syz_tc_op_update);
@@ -696,8 +725,6 @@ static void netlink_add_device(struct nlmsg* nlmsg, int sock, const char* type,
 static void netlink_add_veth(struct nlmsg* nlmsg, int sock, const char* name,
 			     const char* peer)
 {
-	netlink_add_device_impl(nlmsg, "veth", name, false);
-	netlink_nest(nlmsg, IFLA_INFO_DATA);
 	netlink_nest(nlmsg, VETH_INFO_PEER);
 	nlmsg->pos += sizeof(struct ifinfomsg);
 	netlink_attr(nlmsg, IFLA_IFNAME, peer, strlen(peer));

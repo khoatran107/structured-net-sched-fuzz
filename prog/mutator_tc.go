@@ -264,10 +264,10 @@ func GenerateTcRunScenarioCall(g *Gen, meta *Syscall) (*Call, []*Call) {
 				switch f.Name {
 				case "target_id":
 					inner[j] = MakeConstArg(f.Type, DirIn, targetID)
+				case "packet_num":
+					inner[j] = MakeConstArg(f.Type, DirIn, uint64(r.Intn(4)+1))
 				case "packet_len":
 					inner[j] = MakeConstArg(f.Type, DirIn, uint64(r.Intn(1500)+1))
-				case "priority":
-					inner[j] = MakeConstArg(f.Type, DirIn, uint64(r.Intn(8)))
 				default:
 					inner[j] = f.Type.DefaultArg(DirIn)
 				}
@@ -622,10 +622,10 @@ func makeTrafficAction(trafficStruct *StructType, unionType *UnionType) Arg {
 		switch f.Name {
 		case "target_id":
 			inner[j] = MakeConstArg(f.Type, DirIn, 0)
-		case "packet_len":
+		case "packet_num":
 			inner[j] = MakeConstArg(f.Type, DirIn, 1)
-		case "priority":
-			inner[j] = MakeConstArg(f.Type, DirIn, 0)
+		case "packet_len":
+			inner[j] = MakeConstArg(f.Type, DirIn, 64)
 		default:
 			inner[j] = f.Type.DefaultArg(DirIn)
 		}
@@ -970,7 +970,7 @@ func (ctx *mutator) tcCrossover(callIdx int) bool {
 }
 
 // fuzzTCAction mutates the timeline (traffic / update actions). Dimension 2.
-// - Send packet: append tc_op_traffic with random packet_len.
+// - Send packet: append tc_op_traffic with random packet_num and packet_len.
 // - Modify: append random bytes to timeline_blob and append tc_op_update.
 func (ctx *mutator) fuzzTCAction(callIdx int) bool {
 	c := ctx.p.Calls[callIdx]
@@ -1044,10 +1044,10 @@ func (ctx *mutator) fuzzTCAction(callIdx int) bool {
 			switch f.Name {
 			case "target_id":
 				inner[i] = MakeConstArg(f.Type, DirIn, targetID)
+			case "packet_num":
+				inner[i] = MakeConstArg(f.Type, DirIn, uint64(r.Intn(4)+1))
 			case "packet_len":
 				inner[i] = MakeConstArg(f.Type, DirIn, uint64(r.Intn(1500)+1))
-			case "priority":
-				inner[i] = MakeConstArg(f.Type, DirIn, uint64(r.Intn(8)))
 			default:
 				inner[i] = f.Type.DefaultArg(DirIn)
 			}
