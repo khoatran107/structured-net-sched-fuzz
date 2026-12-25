@@ -38,12 +38,29 @@ func (r *randGen) maybeGenerateTCProg(s *state, ncalls int) []*Call {
 	if pct == 0 || ncalls < 2 || r.Intn(100) >= pct {
 		return nil
 	}
-	t := r.generateTCTree(0)
-	t.Trim(min(ncalls-1, TCMaxTreeCalls))
+	t := r.generateTCTreeDev(0, r.target.tcVethEnabled(s.ct))
+	t.Trim(min(ncalls-t.preludeCalls(), TCMaxTreeCalls))
 	if t.Empty() {
 		return nil
 	}
-	return r.lowerTCTree(s, t, nil)
+	calls, _ := r.lowerTCTree(s, t, nil, nil)
+	return calls
+}
+
+// tcVethEnabled returns true if TC trees may be attached to tc_veth0: the descriptions
+// have ioctl$sock_SIOCGIFINDEX_tc and the choice table (if any) enables it.
+func (target *Target) tcVethEnabled(ct *ChoiceTable) bool {
+	d := target.tcDesc()
+	return d != nil && d.ifindexCall != nil && (ct == nil || ct.Generatable(d.ifindexCall.ID))
+}
+
+// preludeCalls returns the number of calls Lower emits before the tree calls
+// (socket$nl_route and, for tc_veth0 trees, ioctl$sock_SIOCGIFINDEX_tc).
+func (t *TCTree) preludeCalls() int {
+	if t.Dev == TCDevVeth {
+		return 2
+	}
+	return 1
 }
 
 // mutateTC does a single structural mutation of the program's TC tree:
@@ -73,7 +90,7 @@ func (r *randGen) mutateTCTree(t *TCTree) bool {
 	nodes := t.Nodes()
 	if len(nodes) == 0 {
 		t1 := r.generateTCTree(0)
-		t.Root, t.Ingress = t1.Root, t1.Ingress
+		t.Dev, t.Root, t.Ingress = t1.Dev, t1.Root, t1.Ingress
 		t.Relink()
 		return true
 	}

@@ -42,6 +42,8 @@ var tcMutateOps = []*tcMutateOp{
 	{"dup", 5, (*tcMut).duplicate},
 	// Add/remove/swap the ingress/clsact qdisc, move filters between egress and ingress.
 	{"ingress", 6, (*tcMut).ingressOps},
+	// Move the tree between lo and the multiqueue tc_veth0.
+	{"dev", 4, (*tcMut).switchDev},
 }
 
 var tcMutateOpsWeight = func() int {
@@ -76,17 +78,27 @@ func (ctx *mutator) mutateTCTreeOps(op *tcMutateOp, attempts int) bool {
 		return false
 	}
 	t := l.Tree
+	vethOK := p.Target.tcVethEnabled(ctx.ct)
+	m := &tcMut{r: r, d: d, t: t, corpus: ctx.corpus, maxCalls: maxCalls, vethOK: vethOK}
 	if t.Empty() {
-		t1 := r.generateTCTree(0)
-		t.Root, t.Ingress = t1.Root, t1.Ingress
+		t1 := r.generateTCTreeDev(0, vethOK)
+		t.Dev, t.Root, t.Ingress = t1.Dev, t1.Root, t1.Ingress
 		t.Relink()
 		t.Trim(maxCalls)
 		if t.Empty() {
 			return false
 		}
-	} else {
-		m := &tcMut{r: r, d: d, t: t, corpus: ctx.corpus, maxCalls: maxCalls}
-		if !m.mutate(op, attempts) {
+	} else if !m.mutate(op, attempts) {
+		return false
+	}
+	if t.Dev == TCDevVeth && !vethOK {
+		// E.g. a splice from a tc_veth0 tree, but the ioctl is not enabled.
+		m.setDev(TCDevIfindex)
+	}
+	if t.Dev == TCDevVeth && l.DevRes == nil {
+		// Room for ioctl$sock_SIOCGIFINDEX_tc.
+		t.Trim(maxCalls - 1)
+		if t.Empty() {
 			return false
 		}
 	}
@@ -101,6 +113,7 @@ type tcMut struct {
 	t        *TCTree
 	corpus   []*Prog
 	maxCalls int
+	vethOK   bool // trees may be moved to tc_veth0
 }
 
 func (m *tcMut) chooseOp() *tcMutateOp {
@@ -653,10 +666,6 @@ func (m *tcMut) genWrapper() *TCNode {
 	for i := 0; i < 10; i++ {
 		g := m.r.newTCGen(m.t, 3+m.r.Intn(6))
 		n := g.qdisc(tcRootOnly, 0)
-		if tcQdiscDefOf(n.Kind).MultiQueue && !m.r.oneOf(4) {
-			// Multiqueue roots fail on most test devices.
-			continue
-		}
 		if len(tcLeafSlots(n, 0, nil)) != 0 {
 			tcLinkSubtree(n)
 			return n
@@ -803,6 +812,9 @@ func (m *tcMut) pickSwapKind(n *TCNode) *tcQdiscDef {
 				continue
 			}
 		}
+		if def.MultiQueue && m.t.Dev != TCDevVeth {
+			continue
+		}
 		all = append(all, def)
 		if tcFamily(def.Model) == family {
 			same = append(same, def)
@@ -844,6 +856,10 @@ func (m *tcMut) changeKind(n *TCNode, def *tcQdiscDef) {
 	}
 	n.Kind = def.Kind
 	n.Options = g.options(m.d.qdiscKinds, m.d.qdiscKindIdx[def.Kind], def.Required, def.Forbidden)
+	if def.MultiQueue && g.wantSane() {
+		// Raw mqprio/taprio options are practically never accepted.
+		g.saneQdisc(n, n.Parent == nil)
+	}
 	switch def.Model {
 	case tcClassless, tcIngressHook:
 		n.Children = nil
@@ -1370,4 +1386,79 @@ func (m *tcMut) ingressOps() bool {
 		})
 	}
 	return tcRunOps(r, ops)
+}
+
+// ---------------------------------------------------------------------------
+// Device.
+
+// switchDev moves the tree to the other device (see setDev).
+func (m *tcMut) switchDev() bool {
+	if m.t.Dev == TCDevVeth {
+		return m.setDev(TCDevIfindex)
+	}
+	if !m.vethOK {
+		return false
+	}
+	return m.setDev(TCDevVeth)
+}
+
+// setDev moves the tree to device dev. lo -> tc_veth0 keeps the tree (tc_veth0 accepts
+// all kinds) and sometimes places the old root under a queue of a new mq/mqprio/taprio
+// root; tc_veth0 -> lo replaces multiqueue qdiscs: mq/mqprio/taprio/multiq become prio
+// (keeping the queue qdiscs as bands), cake_mq becomes cake.
+func (m *tcMut) setDev(dev TCDev) bool {
+	t := m.t
+	if dev == TCDevVeth {
+		t.Dev = TCDevVeth
+		if t.Root != nil && m.r.bin() {
+			if root := m.genMQRoot(); root != nil && m.wrapRoot(root) {
+				return true
+			}
+		}
+		return m.finish()
+	}
+	t.Relink()
+	for i := 0; i < TCMaxNodes; i++ {
+		var mq *TCNode
+		for _, n := range t.Nodes() {
+			if n.Role == TCQdisc && tcQdiscDefOf(n.Kind).MultiQueue {
+				mq = n
+				break
+			}
+		}
+		if mq == nil {
+			break
+		}
+		kind := "prio"
+		if mq.Kind == "cake_mq" {
+			kind = "cake"
+		}
+		if def := m.d.qdiscDef(kind); def != nil {
+			m.changeKind(mq, def)
+		} else if mq == t.Root {
+			t.Root = nil
+		} else {
+			tcUnlink(mq)
+		}
+		t.Relink()
+	}
+	t.Dev, t.Ifindex = TCDevIfindex, 1
+	return m.finish()
+}
+
+// genMQRoot generates a detached mq/mqprio/taprio qdisc without queue qdiscs.
+func (m *tcMut) genMQRoot() *TCNode {
+	var defs []*tcQdiscDef
+	for _, kind := range []string{"mq", "mqprio", "taprio"} {
+		if def := m.d.qdiscDef(kind); def != nil {
+			defs = append(defs, def)
+		}
+	}
+	if len(defs) == 0 {
+		return nil
+	}
+	g := m.r.newTCGen(m.t, 1) // no budget for queue qdiscs
+	n := g.qdiscOfKind(defs[m.r.Intn(len(defs))], 0)
+	tcLinkSubtree(n)
+	return n
 }

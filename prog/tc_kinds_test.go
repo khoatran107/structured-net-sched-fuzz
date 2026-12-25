@@ -22,12 +22,25 @@ func TestTCQdiscKindDistribution(t *testing.T) {
 	counts := make(map[string]int)
 	lowered := make(map[string]int)
 	total := 0
+	vethTrees, vethRoots, mqRoots := 0, 0, 0
 	for i := 0; i < trees; i++ {
 		tree := r.generateTCTree(0)
 		for _, n := range tree.Nodes() {
 			if n.Role == TCQdisc {
 				counts[n.Kind]++
 				total++
+				if tcQdiscDefOf(n.Kind).MultiQueue && tree.Dev != TCDevVeth {
+					t.Fatalf("multiqueue qdisc %v on %v", n.Kind, tree.Dev)
+				}
+			}
+		}
+		if tree.Dev == TCDevVeth {
+			vethTrees++
+			if tree.Root != nil {
+				vethRoots++
+				if tcQdiscDefOf(tree.Root.Kind).MultiQueue {
+					mqRoots++
+				}
 			}
 		}
 		p, err := target.LowerTCTree(rand.NewSource(r.Int63()), tree)
@@ -50,16 +63,28 @@ func TestTCQdiscKindDistribution(t *testing.T) {
 	}
 	sort.Slice(kinds, func(i, j int) bool { return counts[kinds[i]] > counts[kinds[j]] })
 	for _, kind := range kinds {
-		t.Logf("%-16v %6v (%5.2f%%) lowered+lifted %6v", kind, counts[kind],
-			100*float64(counts[kind])/float64(total), lowered[kind])
+		mq := ""
+		if tcQdiscDefOf(kind).MultiQueue {
+			mq = " (multiqueue)"
+		}
+		t.Logf("%-16v %6v (%5.2f%%) lowered+lifted %6v%v", kind, counts[kind],
+			100*float64(counts[kind])/float64(total), lowered[kind], mq)
+	}
+	mqShare := 100 * float64(mqRoots) / float64(max(vethRoots, 1))
+	t.Logf("tc_veth0 trees: %v/%v (%.1f%%), multiqueue roots of tc_veth0 trees: %v/%v (%.1f%%)",
+		vethTrees, trees, 100*float64(vethTrees)/float64(trees), mqRoots, vethRoots, mqShare)
+	if vethTrees < trees/3 || vethTrees > trees*6/10 {
+		t.Errorf("bad share of tc_veth0 trees: %v/%v", vethTrees, trees)
+	}
+	if mqShare < 20 || mqShare > 40 {
+		t.Errorf("bad share of multiqueue roots on tc_veth0: %.1f%%", mqShare)
 	}
 	for _, def := range tcQdiscDefs {
 		if target.tcDesc().qdiscDef(def.Kind) == nil {
 			t.Logf("kind %v is not supported by the descriptions", def.Kind)
 			continue
 		}
-		// Multiqueue kinds are never generated for lo (the default device).
-		if counts[def.Kind] == 0 && !def.MultiQueue {
+		if counts[def.Kind] == 0 {
 			t.Errorf("qdisc kind %v was never generated in %v trees", def.Kind, trees)
 		}
 		if lowered[def.Kind] != counts[def.Kind] {

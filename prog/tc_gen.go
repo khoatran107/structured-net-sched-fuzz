@@ -40,13 +40,31 @@ func (r *randGen) newTCGen(t *TCTree, budget int) *tcGen {
 	}
 }
 
+const (
+	// tcVethPercent is the probability (in percent) that a generated tree is attached
+	// to the multiqueue device tc_veth0 (otherwise to lo).
+	tcVethPercent = 45
+	// tcVethMQRootPercent is the probability (in percent) that the egress root of a
+	// generated tc_veth0 tree is a multiqueue qdisc (mq, mqprio, taprio, multiq, cake_mq).
+	tcVethMQRootPercent = 30
+)
+
 // generateTCTree generates a random valid tree with at most budget nodes
 // (budget <= 0 means random size).
 func (r *randGen) generateTCTree(budget int) *TCTree {
+	return r.generateTCTreeDev(budget, true)
+}
+
+// generateTCTreeDev is like generateTCTree; the tree is on lo if allowVeth is not set
+// (e.g. the choice table does not enable ioctl$sock_SIOCGIFINDEX_tc).
+func (r *randGen) generateTCTreeDev(budget int, allowVeth bool) *TCTree {
 	if budget <= 0 {
 		budget = 2 + r.biasedRand(TCMaxNodes/2, 3)
 	}
 	t := r.target.NewTCTree()
+	if allowVeth && r.target.tcDesc().ifindexCall != nil && r.Intn(100) < tcVethPercent {
+		t.Dev = TCDevVeth
+	}
 	g := r.newTCGen(t, budget)
 	if r.nOutOf(9, 10) {
 		t.Root = g.qdisc(tcRootOnly, 0)
@@ -63,6 +81,23 @@ func (r *randGen) generateTCTree(budget int) *TCTree {
 // qdisc generates a random qdisc subtree for the placement:
 // tcRootOnly - egress root, tcIngressOnly - ingress slot, tcAnywhere - leaf of a class.
 func (g *tcGen) qdisc(placement tcPlacement, depth int) *TCNode {
+	r := g.r
+	// Egress roots of tc_veth0 trees: multiqueue kinds or the rest, with a fixed share.
+	mq := 0 // 0 - any, 1 - multiqueue only, -1 - no multiqueue kinds
+	if placement == tcRootOnly && g.t.Dev == TCDevVeth {
+		mq = -1
+		if r.Intn(100) < tcVethMQRootPercent {
+			mq = 1
+		}
+	}
+	if def := g.pickQdisc(placement, depth, mq); def != nil {
+		return g.qdiscOfKind(def, depth)
+	}
+	return g.qdiscOfKind(g.pickQdisc(placement, depth, 0), depth)
+}
+
+// pickQdisc picks a random qdisc kind for the placement (see qdisc), or nil.
+func (g *tcGen) pickQdisc(placement tcPlacement, depth, mq int) *tcQdiscDef {
 	r := g.r
 	var defs []*tcQdiscDef
 	total := 0
@@ -87,22 +122,26 @@ func (g *tcGen) qdisc(placement tcPlacement, depth int) *TCNode {
 		if def.Model != tcClassless && def.Model != tcIngressHook && g.budget < 3 && placement != tcIngressOnly {
 			continue
 		}
-		if def.MultiQueue && g.t.Ifindex == 1 {
+		if def.MultiQueue && g.t.Dev != TCDevVeth {
 			// lo is not a multiqueue device: these kinds are always rejected.
+			continue
+		}
+		if mq == 1 && !def.MultiQueue || mq == -1 && def.MultiQueue {
 			continue
 		}
 		defs = append(defs, def)
 		total += g.weight(def, depth)
 	}
+	if total == 0 {
+		return nil
+	}
 	v := r.Intn(total)
-	var def *tcQdiscDef
 	for _, d := range defs {
 		if v -= g.weight(d, depth); v < 0 {
-			def = d
-			break
+			return d
 		}
 	}
-	return g.qdiscOfKind(def, depth)
+	return nil
 }
 
 func (g *tcGen) weight(def *tcQdiscDef, depth int) int {

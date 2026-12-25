@@ -20,7 +20,9 @@
 //   - classes of fixed-band (prio, ...), single-child (tbf, netem, ...) and clsact
 //     qdiscs are "implicit": they exist as soon as the qdisc exists, cannot be created
 //     with RTM_NEWTCLASS and their number is a function of the qdisc (kind + options);
-//   - handles are not stored: they are allocated deterministically by AssignHandles.
+//   - handles are not stored: they are allocated deterministically by AssignHandles;
+//   - multiqueue qdiscs (mq, mqprio, taprio, multiq, cake_mq) exist only on trees of the
+//     multiqueue device tc_veth0 (TCDevVeth): Fix moves a tree with such a qdisc there.
 
 package prog
 
@@ -90,10 +92,41 @@ func (r TCRole) String() string {
 	return "class"
 }
 
+// TCDev is the device a TC tree is attached to.
+type TCDev int
+
+const (
+	// TCDevIfindex: the device with ifindex TCTree.Ifindex (1 == lo, a single TX queue).
+	TCDevIfindex TCDev = iota
+	// TCDevVeth: tc_veth0, a veth with tcVethQueues TX queues created by the executor
+	// (initialize_tc_netdevices in executor/common_linux.h). Its ifindex is resolved at
+	// runtime with ioctl$sock_SIOCGIFINDEX_tc, so programs carry an ifindex resource.
+	TCDevVeth
+)
+
+const (
+	tcVethName     = "tc_veth0"
+	tcVethPeerName = "tc_veth1"
+	// tcVethQueues is the number of TX (and RX) queues of tc_veth0/tc_veth1.
+	tcVethQueues = 8
+	// tcIfindexCall resolves the ifindex of tc_veth0/tc_veth1.
+	tcIfindexCall = "ioctl$sock_SIOCGIFINDEX_tc"
+)
+
+func (d TCDev) String() string {
+	if d == TCDevVeth {
+		return tcVethName
+	}
+	return "ifindex"
+}
+
 // TCTree is the genome: TC configuration of one device.
 type TCTree struct {
 	Target *Target
-	// Ifindex of the device (1 == lo).
+	// Dev is the device of the tree.
+	Dev TCDev
+	// Ifindex of the device for TCDevIfindex (1 == lo). For TCDevVeth it's only used as
+	// the value of ifindex resources inside of options (e.g. mirred targets).
 	Ifindex uint64
 	// Root is the egress root qdisc (parent TC_H_ROOT), or nil.
 	Root *TCNode
@@ -243,11 +276,15 @@ var tcQdiscDefs = []*tcQdiscDef{
 	{Kind: "prio", Model: tcBands, QdiscFilters: true, Weight: 6},
 	{Kind: "ets", Model: tcBands, BandsAttr: "TCA_ETS_NBANDS", QdiscFilters: true,
 		Required: []string{"TCA_ETS_NBANDS"}, Weight: 5},
-	{Kind: "multiq", Model: tcBands, Bands: 1, QdiscFilters: true, MultiQueue: true, Weight: 1},
-	{Kind: "mq", Model: tcBands, Bands: 1, Placement: tcRootOnly, MultiQueue: true, Weight: 1},
-	{Kind: "mqprio", Model: tcBands, Bands: 1, Placement: tcRootOnly, MultiQueue: true, Weight: 1},
-	{Kind: "taprio", Model: tcBands, Bands: 1, Placement: tcRootOnly, MultiQueue: true, Weight: 1},
-	{Kind: "cake_mq", Model: tcBands, Bands: 1, Placement: tcRootOnly, MultiQueue: true, Weight: 1},
+	// Multiqueue kinds exist only on TCDevVeth trees. multiq has one band per real TX queue
+	// (it ignores the requested number of bands); mq/mqprio/taprio have one class per TX
+	// queue (maj:1..N) that holds the queue's qdisc; cake_mq has per-queue classes too,
+	// but they can't be grafted (EOPNOTSUPP), so they are not modelled.
+	{Kind: "multiq", Model: tcBands, Bands: tcVethQueues, QdiscFilters: true, MultiQueue: true, Weight: 2},
+	{Kind: "mq", Model: tcBands, Bands: tcVethQueues, Placement: tcRootOnly, MultiQueue: true, Weight: 3},
+	{Kind: "mqprio", Model: tcBands, Bands: tcVethQueues, Placement: tcRootOnly, MultiQueue: true, Weight: 3},
+	{Kind: "taprio", Model: tcBands, Bands: tcVethQueues, Placement: tcRootOnly, MultiQueue: true, Weight: 3},
+	{Kind: "cake_mq", Placement: tcRootOnly, MultiQueue: true, Weight: 5},
 	{Kind: "htb", Model: tcClassful, Hierarchical: true, MaxDepth: 8, QdiscFilters: true, ClassFilters: true,
 		Required: []string{"TCA_HTB_INIT"}, ClassRequired: []string{"TCA_HTB_PARMS"}, Weight: 8},
 	{Kind: "hfsc", Model: tcClassful, Hierarchical: true, MaxDepth: 8, QdiscFilters: true, ClassFilters: true,
@@ -292,11 +329,13 @@ var tcActionKinds = map[string]int{
 type tcDesc struct {
 	sendmsg *Syscall // sendmsg$nl_route_sched
 	socket  *Syscall // socket$nl_route
-	ptrMsg  *PtrType // msghdr pointer
-	msghdr  *StructType
-	iovec   *StructType
-	msg     *UnionType     // netlink_msg_route_sched
-	opIdx   map[string]int // "newqdisc" -> index in msg
+	// ifindexCall is ioctl$sock_SIOCGIFINDEX_tc (nil if not described: no tc_veth0 trees).
+	ifindexCall *Syscall
+	ptrMsg      *PtrType // msghdr pointer
+	msghdr      *StructType
+	iovec       *StructType
+	msg         *UnionType     // netlink_msg_route_sched
+	opIdx       map[string]int // "newqdisc" -> index in msg
 	// Top-level attribute unions and the index of the kind-options field in them.
 	qdiscAttrs, classAttrs, filterAttrs *UnionType
 	qdiscKindAttr, classKindAttr        int
@@ -340,6 +379,9 @@ func buildTCDesc(target *Target) (ret *tcDesc) {
 	}
 	if d.sendmsg == nil || d.socket == nil || len(d.sendmsg.Args) != 3 {
 		return nil
+	}
+	if c := target.SyscallMap[tcIfindexCall]; c != nil && len(c.Args) == 3 {
+		d.ifindexCall = c
 	}
 	d.ptrMsg = d.sendmsg.Args[1].Type.(*PtrType)
 	d.msghdr = d.ptrMsg.Elem.(*StructType)
@@ -808,7 +850,7 @@ func (n *TCNode) AcceptsFilters() bool {
 
 // Clone returns a deep copy of the tree (filter targets are remapped).
 func (t *TCTree) Clone() *TCTree {
-	t1 := &TCTree{Target: t.Target, Ifindex: t.Ifindex}
+	t1 := &TCTree{Target: t.Target, Dev: t.Dev, Ifindex: t.Ifindex}
 	m := make(map[*TCNode]*TCNode)
 	var filters []*TCFilter
 	t1.Root = cloneTCNode(t.Root, m, &filters)
@@ -962,7 +1004,11 @@ func (t *TCTree) String() string {
 	}
 	buf := new(bytes.Buffer)
 	h := t.AssignHandles()
-	fmt.Fprintf(buf, "dev %v\n", t.Ifindex)
+	if t.Dev == TCDevVeth {
+		fmt.Fprintf(buf, "dev %v\n", tcVethName)
+	} else {
+		fmt.Fprintf(buf, "dev %v\n", t.Ifindex)
+	}
 	var dump func(n *TCNode, depth int)
 	dump = func(n *TCNode, depth int) {
 		indent := strings.Repeat("  ", depth)
@@ -1060,6 +1106,10 @@ func (t *TCTree) check(fix bool) error {
 		return fmt.Errorf("target %v/%v does not support TC trees", t.Target.OS, t.Target.Arch)
 	}
 	c := &tcChecker{t: t, d: d, fix: fix, inTree: make(map[*TCNode]bool)}
+	if (t.Dev != TCDevIfindex && t.Dev != TCDevVeth || t.Dev == TCDevVeth && d.ifindexCall == nil) &&
+		c.fail("bad device %v", int(t.Dev)) {
+		t.Dev = TCDevIfindex
+	}
 	if t.Ifindex == 0 && c.fail("zero ifindex") {
 		t.Ifindex = 1
 	}
@@ -1327,6 +1377,11 @@ func (c *tcChecker) checkQdisc(n *TCNode, depth int) bool {
 	}
 	if n.Implicit && c.fail("implicit qdisc %v", n.Kind) {
 		n.Implicit = false
+	}
+	if def.MultiQueue && c.t.Dev != TCDevVeth && c.fail("multiqueue qdisc %v on device %v", n.Kind, c.t.Dev) {
+		// Device rule: a multiqueue qdisc (e.g. spliced from a tc_veth0 tree) moves the
+		// whole tree to tc_veth0, which supports all kinds; the tree itself is kept.
+		c.t.Dev = TCDevVeth
 	}
 	if !c.takeNode(n, depth) {
 		return false

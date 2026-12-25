@@ -21,6 +21,13 @@ type TCLift struct {
 	Timeline []int
 	// Sock is the netlink socket resource used by the first tree call (nil if none).
 	Sock *ResultArg
+	// Dev and Ifindex are the device of the tree calls in the program (Tree.Dev and
+	// Tree.Ifindex may be changed by mutations).
+	Dev     TCDev
+	Ifindex uint64
+	// DevRes is the ifindex resource of tc_veth0 used by the first tree call for
+	// TCDevVeth trees (produced by ioctl$sock_SIOCGIFINDEX_tc), nil otherwise.
+	DevRes *ResultArg
 	// OldHandles maps handles used in the program to nodes of Tree
 	// (qdiscs: maj:0, classes: maj:min). Used to remap handles in timeline calls.
 	OldHandles map[uint32]*TCNode
@@ -83,6 +90,9 @@ type tcLifter struct {
 	l      *TCLift
 	qdiscs map[uint32]*TCNode // old maj:0 -> qdisc
 	gotDev bool
+	// devNames maps ifindex resources produced by ioctl$sock_SIOCGIFINDEX_tc
+	// to the device names.
+	devNames map[*ResultArg]string
 }
 
 // LiftTCTree recovers the TC tree from p. Calls that create qdiscs/classes/filters
@@ -96,14 +106,20 @@ func LiftTCTree(p *Prog) *TCLift {
 		OldFilterHandles: make(map[uint32]*TCFilter),
 	}
 	d := p.Target.tcDesc()
-	lf := &tcLifter{d: d, t: l.Tree, l: l, qdiscs: make(map[uint32]*TCNode)}
+	lf := &tcLifter{d: d, t: l.Tree, l: l, qdiscs: make(map[uint32]*TCNode),
+		devNames: make(map[*ResultArg]string)}
 	for i, c := range p.Calls {
+		if name, res := tcIfindexCallInfo(c); res != nil {
+			lf.devNames[res] = name
+		}
 		if d != nil && lf.lift(c) {
 			l.TreeCalls = append(l.TreeCalls, i)
 		} else {
 			l.Timeline = append(l.Timeline, i)
 		}
 	}
+	// The device as used by the program (Fix may move the tree to tc_veth0).
+	l.Dev, l.Ifindex = l.Tree.Dev, l.Tree.Ifindex
 	if d != nil {
 		l.Tree.Fix()
 	}
@@ -112,13 +128,21 @@ func LiftTCTree(p *Prog) *TCLift {
 
 func (lf *tcLifter) lift(c *Call) bool {
 	m := lf.d.parseTCMsg(c)
-	if m == nil || m.handle == nil || m.fd == nil || m.fd.Res == nil || m.ifindex == nil || m.ifindex.Res != nil {
+	if m == nil || m.handle == nil || m.fd == nil || m.fd.Res == nil || m.ifindex == nil {
 		return false
 	}
 	if m.flags&(tcNlmFRequest|tcNlmFCreate) != tcNlmFRequest|tcNlmFCreate {
 		return false
 	}
-	if lf.gotDev && m.ifindex.Val != lf.t.Ifindex {
+	// The device: a plain ifindex value or the ifindex resource of tc_veth0.
+	dev := TCDevIfindex
+	if m.ifindex.Res != nil {
+		if lf.devNames[m.ifindex.Res] != tcVethName || m.ifindex.OpDiv != 0 || m.ifindex.OpAdd != 0 {
+			return false
+		}
+		dev = TCDevVeth
+	}
+	if lf.gotDev && (dev != lf.t.Dev || dev == TCDevIfindex && m.ifindex.Val != lf.t.Ifindex) {
 		return false
 	}
 	handle, parent := tcHandleVal(m.handle), tcHandleVal(m.parent)
@@ -134,7 +158,12 @@ func (lf *tcLifter) lift(c *Call) bool {
 	if ok {
 		if !lf.gotDev {
 			lf.gotDev = true
-			lf.t.Ifindex = m.ifindex.Val
+			lf.t.Dev = dev
+			if dev == TCDevVeth {
+				lf.l.DevRes = m.ifindex.Res
+			} else {
+				lf.t.Ifindex = m.ifindex.Val
+			}
 			lf.l.Sock = m.fd.Res
 		}
 	}
@@ -163,7 +192,7 @@ func (lf *tcLifter) kindAttr(m *tcMsg, attrs *UnionType, kindIdx int) (*UnionArg
 }
 
 func (lf *tcLifter) ifindex(m *tcMsg) uint64 {
-	if lf.gotDev {
+	if lf.gotDev || m.ifindex.Res != nil {
 		return lf.t.Ifindex
 	}
 	return m.ifindex.Val
@@ -349,19 +378,98 @@ func rebuildTCProg(r *randGen, p *Prog, l *TCLift, t *TCTree) {
 			sock = nil
 		}
 	}
+	dev := l.DevRes
+	if dev != nil && !tcProducedBefore(p.Calls[:pos], dev) {
+		dev = nil
+	}
 	treeCalls := append([]int{}, l.TreeCalls...)
 	sort.Sort(sort.Reverse(sort.IntSlice(treeCalls)))
 	for _, idx := range treeCalls {
 		p.RemoveCall(idx)
 	}
 	s := analyze(nil, nil, p, nil)
-	calls := r.lowerTCTree(s, t, sock)
+	calls, newDev := r.lowerTCTree(s, t, sock, dev)
 	timeline := append([]*Call{}, p.Calls...)
 	newCalls := append([]*Call{}, p.Calls[:pos]...)
 	newCalls = append(newCalls, calls...)
 	newCalls = append(newCalls, p.Calls[pos:]...)
 	p.Calls = newCalls
 	tcRemapTimeline(p, timeline, l, t)
+	tcRemapTimelineDev(p, timeline, l, t, newDev)
+}
+
+// tcProducedBefore returns true if res is produced by one of calls.
+func tcProducedBefore(calls []*Call, res *ResultArg) bool {
+	found := false
+	for _, c := range calls {
+		if c.Ret == res {
+			return true
+		}
+		ForeachArg(c, func(arg Arg, _ *ArgCtx) {
+			if arg == res {
+				found = true
+			}
+		})
+		if found {
+			return true
+		}
+	}
+	return false
+}
+
+// tcRemapTimelineDev points device references of timeline calls (tcm_ifindex of tc
+// messages, ifi_index of link events, sll_ifindex of raw packets) that refer to the old
+// device of the program (l.Dev/l.Ifindex/l.DevRes) to the device of the rebuilt tree t
+// (dev is its ifindex resource for tc_veth0 trees). Calls after the tree only.
+func tcRemapTimelineDev(p *Prog, calls []*Call, l *TCLift, t *TCTree, dev *ResultArg) {
+	if l.Dev == t.Dev && (t.Dev == TCDevVeth || l.Ifindex == t.Ifindex) {
+		return
+	}
+	if len(l.TreeCalls) == 0 {
+		return
+	}
+	d := p.Target.tcDesc()
+	after := false
+	inTimeline := make(map[*Call]bool)
+	for _, c := range calls {
+		inTimeline[c] = true
+	}
+	for _, c := range p.Calls {
+		if !inTimeline[c] {
+			after = true // the rebuilt tree calls
+			continue
+		}
+		if !after {
+			continue
+		}
+		for _, arg := range tcDevArgs(d, c) {
+			if l.Dev == TCDevVeth && arg.Res != nil && arg.Res == l.DevRes ||
+				l.Dev == TCDevIfindex && arg.Res == nil && arg.Val == l.Ifindex {
+				tcSetIfindex(arg, t, dev)
+			}
+		}
+	}
+}
+
+// tcDevArgs returns the args of a timeline call that refer to the device of the tree.
+func tcDevArgs(d *tcDesc, c *Call) []*ResultArg {
+	var res []*ResultArg
+	add := func(arg Arg) {
+		if a, ok := arg.(*ResultArg); ok && a.Dir() != DirOut {
+			res = append(res, a)
+		}
+	}
+	switch c.Meta.Name {
+	case "sendmsg$nl_route_sched":
+		if m := d.parseTCMsg(c); m != nil && m.ifindex != nil {
+			res = append(res, m.ifindex)
+		}
+	case tlLinkCall:
+		add(tcArgField(c.Args[1], "vec", "addr", "payload", "ifi_index"))
+	case "sendto$packet_tc":
+		add(tcArgField(c.Args[4], "sll_ifindex"))
+	}
+	return res
 }
 
 // tcRemapTimeline remaps values in timeline calls that refer to tree objects of the old

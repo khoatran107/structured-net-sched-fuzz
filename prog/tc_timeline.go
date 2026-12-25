@@ -81,6 +81,8 @@ type tlGen struct {
 	t      *TCTree
 	h      map[*TCNode]uint32 // handles of tree nodes as used by the program
 	sock   *ResultArg         // netlink route socket of the tree (may be nil)
+	dev    *ResultArg         // ifindex resource of tc_veth0 (TCDevVeth trees, may be nil)
+	peer   *ResultArg         // ifindex resource of tc_veth1 (created on demand)
 	max    int                // max number of calls an op may emit
 	calls  []*Call
 	tg     *tcGen
@@ -105,6 +107,7 @@ func (r *randGen) newTLGen(s *state, l *TCLift, maxCalls int) *tlGen {
 		t:      t,
 		h:      h,
 		sock:   l.Sock,
+		dev:    l.DevRes,
 		max:    maxCalls,
 		tg:     r.newTCGen(t, 1),
 	}
@@ -113,9 +116,11 @@ func (r *randGen) newTLGen(s *state, l *TCLift, maxCalls int) *tlGen {
 // gen runs op and returns the emitted calls, or nil if the op failed.
 func (g *tlGen) gen(op *tlOp) []*Call {
 	g.calls = nil
+	dev, peer := g.dev, g.peer
 	if g.max <= 0 || !op.gen(g) || len(g.calls) == 0 || len(g.calls) > g.max {
 		tlDiscard(g.calls)
 		g.calls = nil
+		g.dev, g.peer = dev, peer
 		return nil
 	}
 	calls := g.calls
@@ -460,10 +465,84 @@ func tlFilterInfo(f *TCFilter) uint32 {
 	return tlFilterPrio(f)<<16 | uint32(tcHtons(f.Protocol))
 }
 
+// veth returns true if the tree is on tc_veth0.
+func (g *tlGen) veth() bool {
+	return g.t.Dev == TCDevVeth
+}
+
+// vethIfindex returns the ifindex resource of tc_veth0 (or of tc_veth1 if peer is set),
+// emitting an ioctl$sock_SIOCGIFINDEX_tc call if necessary. Returns nil on failure.
+func (g *tlGen) vethIfindex(peer bool) *ResultArg {
+	res, name := &g.dev, tcVethName
+	if peer {
+		res, name = &g.peer, tcVethPeerName
+	}
+	if *res != nil {
+		return *res
+	}
+	if g.room() < 2 || !g.enabled(tcIfindexCall) || g.sock == nil && !g.enabled("socket$nl_route") {
+		return nil
+	}
+	c := g.call(tcIfindexCall, tlNewSpec(false).res("fd", g.nlSock(false)).
+		set("arg.ifr_ifrn", func(typ Type, dir Dir) Arg {
+			buf := make([]byte, typ.Size())
+			copy(buf, name)
+			return MakeDataArg(typ, dir, buf)
+		}))
+	_, *res = tcIfindexCallInfo(c)
+	return *res
+}
+
+// ifindex makes the ifindex arg at path refer to the tree's device.
+func (g *tlGen) ifindex(sp *tlSpec, path string) *tlSpec {
+	if g.veth() {
+		if dev := g.vethIfindex(false); dev != nil {
+			return sp.res(path, dev)
+		}
+	}
+	return sp.val(path, g.t.Ifindex)
+}
+
+// retargetIfindex points an existing ifindex arg to the tree's device. If keepOther is
+// set, references to other devices (e.g. tc_veth1) are kept.
+func (g *tlGen) retargetIfindex(arg *ResultArg, keepOther bool) {
+	if arg == nil || keepOther && arg.Res != nil && arg.Res != g.dev {
+		return
+	}
+	if g.veth() {
+		if g.dev != nil {
+			tcSetIfindex(arg, g.t, g.dev)
+		}
+		return
+	}
+	tcSetIfindex(arg, g.t, nil)
+}
+
+// mqPrioRoot returns true if the root qdisc maps skb->priority to traffic classes.
+func (g *tlGen) mqPrioRoot() bool {
+	return g.t.Root != nil && (g.t.Root.Kind == "mqprio" || g.t.Root.Kind == "taprio")
+}
+
+// hasKind returns true if the tree has a qdisc of one of the kinds.
+func (g *tlGen) hasKind(kinds ...string) bool {
+	for _, n := range g.qdiscs() {
+		for _, k := range kinds {
+			if n.Kind == k {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // priority returns a value for SO_PRIORITY: classids of the tree make htb/prio/drr/
-// hfsc/qfq/ets classify by skb->priority.
+// hfsc/qfq/ets classify by skb->priority; mqprio/taprio map priorities 0..15 to
+// traffic classes (and thus to TX queues).
 func (g *tlGen) priority() uint64 {
 	r := g.r
+	if g.mqPrioRoot() && r.bin() {
+		return uint64(r.Intn(16))
+	}
 	if classes := g.classes(false); len(classes) != 0 && r.nOutOf(3, 5) {
 		return uint64(g.h[tlPick(r, classes)])
 	}
@@ -541,7 +620,19 @@ func (g *tlGen) sockopts(fd *ResultArg, fam int) {
 			g.setsockopt("setsockopt$inet6_int", g.constVal("IPV6_TCLASS", 67), g.tos(), fd)
 		}
 	}
+	if g.room() > 1 && g.hasKind("taprio", "etf") && r.bin() && g.enabled(tlTxtimeCall) {
+		// SO_TXTIME: etf and txtime-assist taprio schedule by skb->tstamp.
+		clock := uint64(tcClockTAI)
+		if r.oneOf(5) {
+			clock = g.constVal("CLOCK_MONOTONIC", 1)
+		}
+		g.call(tlTxtimeCall, tlNewSpec(false).res("fd", fd).val("optval.clockid", clock).
+			val("optval.flags", uint64(r.Intn(4))))
+	}
 }
+
+// tlTxtimeCall is the SO_TXTIME variant from socket_netlink_tc_custom.txt.
+const tlTxtimeCall = "setsockopt$sock_txtime_tc"
 
 func (g *tlGen) setsockopt(name string, opt, val uint64, fd *ResultArg) *Call {
 	return g.call(name, tlNewSpec(false).res("fd", fd).val("optname", opt).val("optval", val))
@@ -549,6 +640,15 @@ func (g *tlGen) setsockopt(name string, opt, val uint64, fd *ResultArg) *Call {
 
 func (g *tlGen) socket(name string) *ResultArg {
 	return g.call(name, tlNewSpec(false)).Ret
+}
+
+// dst sets the destination address at path (sockaddr_in/sockaddr_in6): 172.30.0.2 (the
+// remote end of tc_veth0) for IPv4 on tc_veth0 trees, otherwise 127.0.0.1/::1 (lo).
+func (g *tlGen) dst(sp *tlSpec, path string, fam int) *tlSpec {
+	if g.veth() && fam == tlFamIPv4 {
+		return sp.opt(path+".addr", "tc_remote")
+	}
+	return tlLoopback(sp, path, fam)
 }
 
 // loopback sets the address at path (sockaddr_in/sockaddr_in6) to 127.0.0.1/::1.
@@ -570,30 +670,39 @@ func tlInetNames(fam int) (udp, tcp, icmp, send, sendmmsg, sendICMP, bind string
 }
 
 func (g *tlGen) inetFam() int {
-	if g.r.nOutOf(3, 5) {
+	// IPv6 traffic of tc_veth0 trees would go through lo (only IPv4 is routed to
+	// tc_veth0); IPv6 frames are sent with AF_PACKET.
+	if g.veth() || g.r.nOutOf(3, 5) {
 		return tlFamIPv4
 	}
 	return tlFamIPv6
 }
 
-// opUDP: UDP datagrams to the loopback address.
+// opUDP: UDP datagrams to the loopback address (to 172.30.0.2 on tc_veth0 trees,
+// from several sockets: every socket has its own tx hash and thus its own TX queue).
 func (g *tlGen) opUDP() bool {
 	fam := g.inetFam()
 	sock, _, _, send, _, _, _ := tlInetNames(fam)
 	if g.room() < 2 || !g.enabled(sock, send) {
 		return false
 	}
-	fd := g.socket(sock)
-	g.sockopts(fd, fam)
-	for i := 0; i < 1+g.r.biasedRand(3, 3) && g.room() > 0; i++ {
-		g.sendto(send, fd, fam, g.sendFlags())
+	socks := 1
+	if g.veth() {
+		socks += g.r.biasedRand(3, 3)
+	}
+	for j := 0; j < socks && g.room() >= 2; j++ {
+		fd := g.socket(sock)
+		g.sockopts(fd, fam)
+		for i := 0; i < 1+g.r.biasedRand(3, 3) && g.room() > 0; i++ {
+			g.sendto(send, fd, fam, g.sendFlags())
+		}
 	}
 	return true
 }
 
 func (g *tlGen) sendto(name string, fd *ResultArg, fam int, flags uint64) *Call {
 	sp := tlNewSpec(true).res("fd", fd).val("f", flags)
-	return g.call(name, tlLoopback(sp, "addr", fam))
+	return g.call(name, g.dst(sp, "addr", fam))
 }
 
 // opUDPBurst: sendmmsg with many datagrams to fill queues (drops, ECN marking, overlimits).
@@ -609,7 +718,7 @@ func (g *tlGen) opUDPBurst() bool {
 		n := 2 + g.r.biasedRand(tlMaxBurst-1, 3)
 		sp := tlNewSpec(true).res("fd", fd).val("f", g.sendFlags()).n("mmsg", n).
 			nilPtr("mmsg[].msg_hdr.msg_control")
-		tlLoopback(sp, "mmsg[].msg_hdr.msg_name", fam)
+		g.dst(sp, "mmsg[].msg_hdr.msg_name", fam)
 		g.call(sendmmsg, sp)
 	}
 	return true
@@ -630,7 +739,11 @@ func (g *tlGen) opTCP() bool {
 }
 
 // opTCPFlow: a real TCP connection over lo (handshake, data, ACKs).
+// tc_veth0 has no peer that answers: a SYN (retransmitted) to 172.30.0.2 instead.
 func (g *tlGen) opTCPFlow() bool {
+	if g.veth() {
+		return g.opTCP()
+	}
 	fam := g.inetFam()
 	_, sock, _, send, _, _, bind := tlInetNames(fam)
 	if g.room() < 5 || !g.enabled(sock, send, bind, "listen") {
@@ -711,10 +824,20 @@ func (g *tlGen) opPacket() bool {
 	}
 	fd := g.call("socket$packet", tlNewSpec(false).val("type", g.constVal("SOCK_RAW", 3))).Ret
 	g.sockopts(fd, tlFamPacket)
+	// On tc_veth0 trees with an ingress qdisc, frames sent on tc_veth1 are received by
+	// tc_veth0 (ingress/clsact); frames sent on tc_veth0 traverse the egress tree.
+	var peer *ResultArg
+	if g.veth() && g.t.Ingress != nil && g.r.oneOf(3) {
+		peer = g.vethIfindex(true)
+	}
 	for i := 0; i < 1+g.r.biasedRand(4, 3) && g.room() > 0; i++ {
 		kind, vlan, proto := g.ethKind()
-		sp := tlNewSpec(true).res("fd", fd).val("f", g.sendFlags()).
-			val("addr.sll_ifindex", g.t.Ifindex).opt("buf.payload.eth2", kind)
+		sp := tlNewSpec(true).res("fd", fd).val("f", g.sendFlags()).opt("buf.payload.eth2", kind)
+		if peer != nil {
+			sp.res("addr.sll_ifindex", peer)
+		} else {
+			g.ifindex(sp, "addr.sll_ifindex")
+		}
 		if vlan {
 			sp.opt("buf.vtag", "val").opt("buf.vtag.tag_ad", "void")
 		} else {
@@ -749,10 +872,10 @@ func (g *tlGen) nlSock(fresh bool) *ResultArg {
 func (g *tlGen) sched(sock *ResultArg, op string, flags uint64, handle, parent, info uint32, attrs []Arg) *Call {
 	sp := tlNewSpec(false).res("fd", sock).opt("msg.vec.addr", op).
 		val("msg.vec.addr.flags", flags).
-		val("msg.vec.addr.payload.ifindex", g.t.Ifindex).
 		set("msg.vec.addr.attrs", func(typ Type, dir Dir) Arg {
 			return MakeGroupArg(typ, dir, attrs)
 		})
+	g.ifindex(sp, "msg.vec.addr.payload.ifindex")
 	c := g.call("sendmsg$nl_route_sched", sp)
 	payload := tcArgField(c.Args[1], "vec", "addr", "payload")
 	tcSetHandle(tcArgField(payload, "tcm_handle"), handle)
@@ -888,7 +1011,12 @@ func (g *tlGen) opFilterChange() bool {
 		}
 	}
 	fake := &TCNode{Role: f.Owner.Role, Kind: f.Owner.Kind, Filters: []*TCFilter{f2}}
-	l := &tcLowerer{r: r, s: g.s, d: g.d, t: g.t, h: g.h, sock: g.nlSock(false)}
+	sock := g.nlSock(false)
+	var dev *ResultArg
+	if g.veth() {
+		dev = g.vethIfindex(false)
+	}
+	l := &tcLowerer{r: r, s: g.s, d: g.d, t: g.t, h: g.h, sock: sock, dev: dev}
 	l.filters(fake)
 	if len(l.calls) != 1 {
 		g.calls = append(g.calls, l.calls...)
@@ -1077,9 +1205,9 @@ func (g *tlGen) opLink() bool {
 	link := func(flags, change uint64, attr string, val uint64) {
 		sp := tlNewSpec(false).res("fd", sock).opt("msg.vec.addr", tlPick(r, []string{"newlink", "setlink"})).
 			val("msg.vec.addr.flags", tcNlmFRequest).
-			val("msg.vec.addr.payload.ifi_index", g.t.Ifindex).
 			val("msg.vec.addr.payload.ifi_flags", flags).
 			val("msg.vec.addr.payload.ifi_change", change)
+		g.ifindex(sp, "msg.vec.addr.payload.ifi_index")
 		if attr != "" {
 			sp.n("msg.vec.addr.attrs", 1).opt("msg.vec.addr.attrs[]", attr).val("msg.vec.addr.attrs[].payload", val)
 		} else {
@@ -1455,8 +1583,8 @@ func (g *tlGen) retarget(c *Call) bool {
 		}
 		_, _, p := g.ethKind()
 		proto.Val = uint64(p)
-		if ifindex, ok := tcArgField(c.Args[4], "sll_ifindex").(*ResultArg); ok && ifindex.Res == nil {
-			ifindex.Val = g.t.Ifindex
+		if ifindex, ok := tcArgField(c.Args[4], "sll_ifindex").(*ResultArg); ok {
+			g.retargetIfindex(ifindex, true)
 		}
 		return true
 	}
@@ -1518,9 +1646,7 @@ func (g *tlGen) retarget(c *Call) bool {
 	default:
 		return false
 	}
-	if m.ifindex != nil && m.ifindex.Res == nil {
-		m.ifindex.Val = g.t.Ifindex
-	}
+	g.retargetIfindex(m.ifindex, false)
 	return true
 }
 

@@ -83,6 +83,7 @@ var tlEmittedCalls = []string{
 	"socket$inet_tcp", "socket$inet6_tcp", "bind$inet", "bind$inet6", "listen",
 	"socket$inet_icmp", "socket$inet6_icmp", "sendto$inet_icmp_tc", "sendto$inet6_icmp_tc",
 	"setsockopt$sock_int", "setsockopt$inet_int", "setsockopt$inet6_int",
+	"ioctl$sock_SIOCGIFINDEX_tc", "setsockopt$sock_txtime_tc",
 }
 
 func tlTestProg(t *testing.T, target *Target, r *randGen) *Prog {
@@ -169,8 +170,9 @@ func tlCheckHandles(t *testing.T, op *tlOp, g *tlGen, calls []*Call) {
 		if m.fd == nil || m.fd.Res == nil {
 			t.Fatalf("op %v: sched call does not use a socket", op.name)
 		}
-		if m.ifindex.Val != g.t.Ifindex {
-			t.Fatalf("op %v: wrong ifindex %v", op.name, m.ifindex.Val)
+		if g.t.Dev == TCDevVeth && (m.ifindex.Res == nil || m.ifindex.Res != g.dev) ||
+			g.t.Dev != TCDevVeth && (m.ifindex.Res != nil || m.ifindex.Val != g.t.Ifindex) {
+			t.Fatalf("op %v: wrong ifindex %v (dev %v)", op.name, m.ifindex.Val, g.t.Dev)
 		}
 		handle, parent := tcHandleVal(m.handle), tcHandleVal(m.parent)
 		if !known[parent] {

@@ -6,12 +6,14 @@
 package prog
 
 import (
+	"bytes"
 	"fmt"
 	"math/rand"
 )
 
-// LowerTCTree lowers the tree into a new program: socket$nl_route followed by
-// RTM_NEWQDISC/RTM_NEWTCLASS/RTM_NEWTFILTER messages in topological order.
+// LowerTCTree lowers the tree into a new program: socket$nl_route (followed by
+// ioctl$sock_SIOCGIFINDEX_tc for tc_veth0 trees, its result is used as tcm_ifindex)
+// followed by RTM_NEWQDISC/RTM_NEWTCLASS/RTM_NEWTFILTER messages in topological order.
 // The tree is normalized with Fix first.
 func (target *Target) LowerTCTree(rs rand.Source, t *TCTree) (*Prog, error) {
 	p, _, err := target.LowerTCTreeInfo(rs, t)
@@ -35,7 +37,7 @@ func (target *Target) LowerTCTreeInfo(rs rand.Source, t *TCTree) (*Prog, []TCCal
 	s := newState(target, nil, nil)
 	p := &Prog{Target: target}
 	t.Fix()
-	calls, origins := r.lowerTCTreeInfo(s, t, nil)
+	calls, origins, _ := r.lowerTCTreeInfo(s, t, nil, nil)
 	for _, c := range calls {
 		s.analyze(c)
 		p.Calls = append(p.Calls, c)
@@ -53,19 +55,22 @@ type tcLowerer struct {
 	t       *TCTree
 	h       map[*TCNode]uint32
 	sock    *ResultArg
+	dev     *ResultArg // ifindex resource of tc_veth0 (TCDevVeth trees)
 	calls   []*Call
 	origins []TCCallOrigin
 }
 
 // lowerTCTree emits calls for the tree. If sock is nil, a socket$nl_route call is
-// emitted first, otherwise all messages are sent to sock.
-// The tree must be valid (see Fix).
-func (r *randGen) lowerTCTree(s *state, t *TCTree, sock *ResultArg) []*Call {
-	calls, _ := r.lowerTCTreeInfo(s, t, sock)
-	return calls
+// emitted first, otherwise all messages are sent to sock. For tc_veth0 trees dev is
+// the ifindex resource of tc_veth0; if it's nil, an ioctl$sock_SIOCGIFINDEX_tc call is
+// emitted (after the socket). Returns the calls and the ifindex resource used (nil for
+// TCDevIfindex trees). The tree must be valid (see Fix).
+func (r *randGen) lowerTCTree(s *state, t *TCTree, sock, dev *ResultArg) ([]*Call, *ResultArg) {
+	calls, _, dev := r.lowerTCTreeInfo(s, t, sock, dev)
+	return calls, dev
 }
 
-func (r *randGen) lowerTCTreeInfo(s *state, t *TCTree, sock *ResultArg) ([]*Call, []TCCallOrigin) {
+func (r *randGen) lowerTCTreeInfo(s *state, t *TCTree, sock, dev *ResultArg) ([]*Call, []TCCallOrigin, *ResultArg) {
 	d := r.target.tcDesc()
 	t.Relink()
 	l := &tcLowerer{r: r, s: s, d: d, t: t, h: t.AssignHandles(), sock: sock}
@@ -79,13 +84,83 @@ func (r *randGen) lowerTCTreeInfo(s *state, t *TCTree, sock *ResultArg) ([]*Call
 		l.origins = append(l.origins, TCCallOrigin{})
 		l.sock = c.Ret
 	}
+	if t.Dev == TCDevVeth {
+		l.dev = dev
+		if l.dev == nil {
+			c, res := r.tcIfindexCall(s, l.sock, tcVethName)
+			l.calls = append(l.calls, c)
+			l.origins = append(l.origins, TCCallOrigin{})
+			l.dev = res
+		}
+	}
 	if t.Root != nil {
 		l.qdisc(t.Root, tcHRoot)
 	}
 	if t.Ingress != nil {
 		l.qdisc(t.Ingress, tcHIngress)
 	}
-	return l.calls, l.origins
+	return l.calls, l.origins, l.dev
+}
+
+// tcIfindexCall returns ioctl$sock_SIOCGIFINDEX_tc(sock, SIOCGIFINDEX, &{name, <ifindex>})
+// and the ifindex resource it produces.
+func (r *randGen) tcIfindexCall(s *state, sock *ResultArg, name string) (*Call, *ResultArg) {
+	meta := r.target.SyscallMap[tcIfindexCall]
+	l := &tcLowerer{r: r, s: s}
+	ptr := meta.Args[2].Type.(*PtrType)
+	req := l.defaultArg(ptr.Elem, ptr.ElemDir)
+	var res *ResultArg
+	ForeachSubArg(req, func(a Arg, _ *ArgCtx) {
+		switch a := a.(type) {
+		case *DataArg:
+			if a.Dir() != DirOut {
+				buf := make([]byte, len(a.Data()))
+				copy(buf, name)
+				a.SetData(buf)
+			}
+		case *ResultArg:
+			if a.Dir() != DirIn && tcIsIfindex(a.Type()) {
+				res = a
+			}
+		}
+	})
+	c := MakeCall(meta, []Arg{
+		MakeResultArg(meta.Args[0].Type, DirIn, sock, 0),
+		meta.Args[1].DefaultArg(DirIn),
+		l.alloc(ptr, req),
+	})
+	r.target.assignSizesCall(c)
+	return c, res
+}
+
+// tcIfindexCallInfo returns the device name and the produced ifindex resource of an
+// ioctl$sock_SIOCGIFINDEX_tc call, or "" if c is not such a call.
+func tcIfindexCallInfo(c *Call) (string, *ResultArg) {
+	if c.Meta.Name != tcIfindexCall || len(c.Args) != 3 {
+		return "", nil
+	}
+	ptr, ok := c.Args[2].(*PointerArg)
+	if !ok || ptr.Res == nil {
+		return "", nil
+	}
+	var name string
+	var res *ResultArg
+	ForeachSubArg(ptr.Res, func(a Arg, _ *ArgCtx) {
+		switch a := a.(type) {
+		case *DataArg:
+			if a.Dir() != DirOut && name == "" {
+				name = string(bytes.TrimRight(a.Data(), "\x00"))
+			}
+		case *ResultArg:
+			if a.Dir() != DirIn && tcIsIfindex(a.Type()) {
+				res = a
+			}
+		}
+	})
+	if res == nil {
+		return "", nil
+	}
+	return name, res
 }
 
 func (l *tcLowerer) qdisc(n *TCNode, parent uint32) {
@@ -178,8 +253,12 @@ func (l *tcLowerer) emit(op string, handle, parent, info uint32, attrs []Arg) {
 	tcSetHandle(tcArgField(nl, "payload", "tcm_handle"), handle)
 	tcSetHandle(tcArgField(nl, "payload", "tcm_parent"), parent)
 	tcSetHandle(tcArgField(nl, "payload", "tcm_info"), info)
-	ifindex := tcArgField(nl, "payload", "ifindex").(*ResultArg)
-	ifindex.Val = l.t.Ifindex
+	payload := tcArgField(nl, "payload").(*GroupArg)
+	for i, f := range payload.Type().(*StructType).Fields {
+		if f.Name == "ifindex" {
+			payload.Inner[i] = tcIfindexArg(payload.Inner[i].Type(), l.t, l.dev)
+		}
+	}
 	tcArgField(nl, "attrs").(*GroupArg).Inner = attrs
 	msg := MakeUnionArg(d.msg, DirIn, nl, idx)
 
@@ -231,4 +310,35 @@ func (l *tcLowerer) defaultArg(typ Type, dir Dir) Arg {
 		}
 	}
 	return typ.DefaultArg(dir)
+}
+
+// tcIfindexArg returns an ifindex arg for the device of t: a reference to dev
+// (the ifindex resource of tc_veth0) for TCDevVeth trees, t.Ifindex otherwise.
+func tcIfindexArg(typ Type, t *TCTree, dev *ResultArg) *ResultArg {
+	if t.Dev == TCDevVeth && dev != nil {
+		return MakeResultArg(typ, DirIn, dev, 0)
+	}
+	return MakeResultArg(typ, DirIn, nil, t.Ifindex)
+}
+
+// tcSetIfindex points an existing ifindex arg to the device of t (see tcIfindexArg).
+func tcSetIfindex(arg *ResultArg, t *TCTree, dev *ResultArg) {
+	if arg == nil {
+		return
+	}
+	if arg.Res != nil {
+		delete(arg.Res.uses, arg)
+		arg.Res = nil
+	}
+	arg.OpDiv, arg.OpAdd = 0, 0
+	if t.Dev == TCDevVeth && dev != nil {
+		arg.Res = dev
+		if dev.uses == nil {
+			dev.uses = make(map[*ResultArg]bool)
+		}
+		dev.uses[arg] = true
+		arg.Val = 0
+		return
+	}
+	arg.Val = t.Ifindex
 }

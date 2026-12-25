@@ -155,13 +155,17 @@ func TestTCLowerLiftRoundTrip(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(p.Calls) != tree.CallCount()+1 {
-			t.Fatalf("lowered %v calls, want %v", len(p.Calls), tree.CallCount()+1)
+		pre := tree.preludeCalls()
+		if len(p.Calls) != tree.CallCount()+pre {
+			t.Fatalf("lowered %v calls, want %v", len(p.Calls), tree.CallCount()+pre)
 		}
 		checkTCProg(t, target, p)
 		l := LiftTCTree(p)
-		if len(l.Timeline) != 1 || l.Timeline[0] != 0 {
+		if len(l.Timeline) != pre || l.Timeline[0] != 0 || l.Timeline[pre-1] != pre-1 {
 			t.Fatalf("unexpected timeline calls %v\n%v\n%s", l.Timeline, want, p.Serialize())
+		}
+		if l.Dev != tree.Dev || (tree.Dev == TCDevVeth) != (l.DevRes != nil) {
+			t.Fatalf("bad lifted device %v %v, want %v", l.Dev, l.DevRes, tree.Dev)
 		}
 		if got := l.Tree.String(); got != want {
 			t.Fatalf("lift(lower(T)) != T: %v", tcTreeDiff(want, got))
@@ -189,7 +193,15 @@ func TestTCLowerDeterministicHandles(t *testing.T) {
 			t.Fatal(err)
 		}
 		seen := make(map[uint32]bool)
-		for _, c := range p.Calls[1:] {
+		var dev *ResultArg
+		if tree.Dev == TCDevVeth {
+			var name string
+			name, dev = tcIfindexCallInfo(p.Calls[1])
+			if name != tcVethName || dev == nil {
+				t.Fatalf("bad ifindex call %v %q", p.Calls[1].Meta.Name, name)
+			}
+		}
+		for _, c := range p.Calls[tree.preludeCalls():] {
 			m := d.parseTCMsg(c)
 			if m == nil {
 				t.Fatalf("can't parse %v", c.Meta.Name)
@@ -198,7 +210,8 @@ func TestTCLowerDeterministicHandles(t *testing.T) {
 			if m.flags != tcNlmFRequest|tcNlmFCreate|tcNlmFExcl {
 				t.Fatalf("bad flags 0x%x", m.flags)
 			}
-			if m.ifindex.Val != 1 || m.fd.Res != p.Calls[0].Ret {
+			if dev == nil && (m.ifindex.Val != 1 || m.ifindex.Res != nil) ||
+				dev != nil && m.ifindex.Res != dev || m.fd.Res != p.Calls[0].Ret {
 				t.Fatalf("bad ifindex/fd")
 			}
 			switch m.op {
@@ -282,14 +295,15 @@ func TestTCRebuildKeepsTimeline(t *testing.T) {
 			t.Fatal(err)
 		}
 		// Append a timeline call that deletes the root qdisc (handle 1:).
-		del := p.Calls[1].cloneForTest()
+		pre := tree.preludeCalls()
+		del := p.Calls[pre].cloneForTest()
 		m := target.tcDesc().parseTCMsg(del)
 		if m.op != "newqdisc" {
 			t.Fatalf("first tree call is %v", m.op)
 		}
 		p.Calls = append(p.Calls, del)
 		l := LiftTCTree(p)
-		if len(l.Timeline) != 2 || l.Timeline[1] != len(p.Calls)-1 {
+		if len(l.Timeline) != pre+1 || l.Timeline[pre] != len(p.Calls)-1 {
 			t.Fatalf("duplicate root qdisc must be timeline: %v", l.Timeline)
 		}
 		// Prepend a new root to the tree: old root 1: becomes 2:.

@@ -463,9 +463,188 @@ func (g *tcGen) saneQdisc(n *TCNode, root bool) {
 		tcSet(init, g.rng(0, 16), "defcls")
 	case "multiq":
 		tcSet(payload, 0, "bands")
+	case "mqprio":
+		g.saneMqprio(payload)
+	case "taprio":
+		g.saneTaprio(opts)
+	case "cake_mq":
+		g.saneAqm("cake", opts, payload)
+		if !g.r.oneOf(10) {
+			// autorate-ingress is rejected for cake_mq (EOPNOTSUPP).
+			tcAttrDrop(opts, "TCA_CAKE_AUTORATE")
+		}
 	}
 	g.saneExtra(n.Extra, n.Kind, root)
 	tcAssignSizes(g.r.target, n.Options)
+}
+
+// saneMqprioQopt makes a tc_mqprio_qopt valid for a device with tcVethQueues TX queues:
+// 1..8 traffic classes with non-overlapping (unless overlap) queue ranges and a priomap
+// that maps to existing traffic classes. hw is set to 0 (no offload).
+func (g *tcGen) saneMqprioQopt(qopt Arg, overlap bool) int {
+	r := g.r
+	numTC := 1 + r.biasedRand(tcVethQueues, 3)
+	if r.oneOf(6) {
+		numTC = tcVethQueues
+	}
+	tcSet(qopt, uint64(numTC), "num_tc")
+	tcSet(qopt, 0, "hw")
+	counts := make([]uint64, tcVethQueues*2)
+	offsets := make([]uint64, tcVethQueues*2)
+	switch {
+	case overlap && r.oneOf(3):
+		// txtime-assist taprio: ranges may overlap.
+		for i := 0; i < numTC; i++ {
+			offsets[i] = uint64(r.Intn(tcVethQueues))
+			counts[i] = 1 + uint64(r.Intn(tcVethQueues-int(offsets[i])))
+		}
+	case r.oneOf(3):
+		// One queue per traffic class.
+		for i := 0; i < numTC; i++ {
+			offsets[i], counts[i] = uint64(i), 1
+		}
+	default:
+		// Contiguous partition of (usually all) queues.
+		queues := tcVethQueues
+		if r.oneOf(6) {
+			queues = numTC + r.Intn(tcVethQueues-numTC+1)
+		}
+		extra := queues - numTC
+		off := uint64(0)
+		for i := 0; i < numTC; i++ {
+			c := 1
+			if i == numTC-1 {
+				c += extra
+			} else if extra > 0 {
+				d := r.Intn(extra + 1)
+				c += d
+				extra -= d
+			}
+			offsets[i], counts[i] = off, uint64(c)
+			off += uint64(c)
+		}
+	}
+	for i, e := range tcAttrArrayOf(tcArgField(qopt, "count")) {
+		tcSet(e, counts[i])
+	}
+	for i, e := range tcAttrArrayOf(tcArgField(qopt, "offset")) {
+		tcSet(e, offsets[i])
+	}
+	prio := make([]byte, 16)
+	mode := r.Intn(3)
+	for i := range prio {
+		switch mode {
+		case 0:
+			prio[i] = byte(i % numTC)
+		case 1:
+			prio[i] = byte(r.Intn(numTC))
+		default:
+			prio[i] = byte(numTC - 1 - min(i, numTC-1))
+		}
+	}
+	tcSetData(tcArgField(qopt, "prio_tc_map"), prio)
+	return numTC
+}
+
+// saneMqprio: without offload (veth has no ndo_setup_tc) mqprio accepts only a valid
+// tc_mqprio_qopt without attributes; mode/shaper/rates need hw offload and are
+// generated rarely (rejected with EINVAL).
+func (g *tcGen) saneMqprio(payload Arg) {
+	g.saneMqprioQopt(tcArgField(payload, "qopt"), false)
+	attrs := tcAttrArray(tcArgField(payload, "attrs"))
+	if g.r.oneOf(20) {
+		tcSet(tcArgField(payload, "qopt"), uint64(1+g.r.Intn(3)), "hw")
+		if attrs != nil {
+			tcSet(g.attrSet(attrs, "TCA_MQPRIO_MODE"), g.pick(0, 1))
+			tcSet(g.attrSet(attrs, "TCA_MQPRIO_SHAPER"), g.pick(0, 1))
+		}
+		return
+	}
+	if attrs != nil {
+		attrs.Inner = nil
+	}
+}
+
+// Taprio flags (include/uapi/linux/pkt_sched.h).
+const (
+	tcTaprioTxtimeAssist = 0x1
+	tcTaprioFullOffload  = 0x2
+	tcClockTAI           = 11
+)
+
+// saneTaprio generates a valid software taprio schedule: a priomap (mqprio qopt), a
+// list of sched entries with intervals that let a minimal frame out, base/cycle time
+// and CLOCK_TAI. txtime-assist and full offload (EOPNOTSUPP on veth) are rare.
+func (g *tcGen) saneTaprio(opts *GroupArg) {
+	if opts == nil {
+		return
+	}
+	r := g.r
+	flags := uint64(0)
+	switch {
+	case r.oneOf(8):
+		flags = tcTaprioTxtimeAssist
+	case r.oneOf(15):
+		flags = tcTaprioFullOffload
+	}
+	tcAttrKeep(opts, "TCA_TAPRIO_ATTR_SCHED_CYCLE_TIME_EXTENSION")
+	numTC := g.saneMqprioQopt(g.attrSet(opts, "TCA_TAPRIO_ATTR_PRIOMAP"), flags == tcTaprioTxtimeAssist)
+	if flags != 0 || r.oneOf(4) {
+		tcSet(g.attrSet(opts, "TCA_TAPRIO_ATTR_FLAGS"), flags)
+	}
+	if flags == tcTaprioTxtimeAssist {
+		tcSet(g.attrSet(opts, "TCA_TAPRIO_ATTR_TXTIME_DELAY"), g.logRange(0, 1<<20))
+	}
+	if flags != tcTaprioFullOffload {
+		clock := uint64(tcClockTAI)
+		if r.oneOf(6) {
+			clock = g.pick(0, 1, 7) // REALTIME, MONOTONIC, BOOTTIME
+		}
+		tcSet(g.attrSet(opts, "TCA_TAPRIO_ATTR_SCHED_CLOCKID"), clock)
+	}
+	base := uint64(0)
+	switch {
+	case r.oneOf(3):
+		base = g.logRange(1, 1<<40)
+	case r.oneOf(6):
+		base = 1 << 62 // far in the future: the schedule never starts
+	}
+	tcSet(g.attrSet(opts, "TCA_TAPRIO_ATTR_SCHED_BASE_TIME"), base)
+	list := g.attrSet(opts, "TCA_TAPRIO_ATTR_SCHED_ENTRY_LIST")
+	entries := g.resize(list, 1+r.biasedRand(8, 3))
+	allGates := uint64(1)<<numTC - 1
+	sum := uint64(0)
+	for _, e := range tcAttrArrayOf(entries) {
+		ent := tcAttrArray(tcArgField(e, "payload"))
+		if ent == nil {
+			continue
+		}
+		ent.Inner = nil
+		cmd := uint64(0) // TC_TAPRIO_CMD_SET_GATES
+		if r.oneOf(8) {
+			cmd = g.pick(1, 2) // SET_AND_HOLD, SET_AND_RELEASE
+		}
+		tcSet(g.attrSet(ent, "TCA_TAPRIO_SCHED_ENTRY_CMD"), cmd)
+		gates := allGates
+		if r.nOutOf(2, 3) {
+			gates = g.rng(1, allGates)
+		}
+		tcSet(g.attrSet(ent, "TCA_TAPRIO_SCHED_ENTRY_GATE_MASK"), gates)
+		interval := g.logRange(1000, 1000000)
+		sum += interval
+		tcSet(g.attrSet(ent, "TCA_TAPRIO_SCHED_ENTRY_INTERVAL"), interval)
+	}
+	switch {
+	case r.oneOf(3):
+		// The kernel computes the cycle time as the sum of intervals.
+	case r.oneOf(2):
+		tcSet(g.attrSet(opts, "TCA_TAPRIO_ATTR_SCHED_CYCLE_TIME"), sum)
+	default:
+		tcSet(g.attrSet(opts, "TCA_TAPRIO_ATTR_SCHED_CYCLE_TIME"), sum+g.logRange(0, 1<<24))
+	}
+	if v := tcAttrGet(opts, "TCA_TAPRIO_ATTR_SCHED_CYCLE_TIME_EXTENSION"); v != nil {
+		tcSet(v, g.logRange(0, 1<<20))
+	}
 }
 
 // tcAttrArrayOf returns elements of an array arg (nil if arg is not an array).
@@ -652,6 +831,9 @@ func tcExtraAllowed(name, kind string, root bool) bool {
 	switch name {
 	case "TCA_STAB":
 		return root
+	case "TCA_RATE":
+		// "Cannot attach rate estimator to a multi-queue root qdisc".
+		return kind != "mq" && kind != "mqprio" && kind != "cake_mq"
 	case "TCA_INGRESS_BLOCK":
 		return kind == "ingress" || kind == "clsact"
 	case "TCA_EGRESS_BLOCK":
