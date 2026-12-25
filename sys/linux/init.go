@@ -64,12 +64,10 @@ func InitTarget(target *prog.Target) {
 		"usb_device_descriptor":         arch.generateUsbDeviceDescriptor,
 		"usb_device_descriptor_printer": arch.generateUsbPrinterDeviceDescriptor,
 		"usb_device_descriptor_hid":     arch.generateUsbHidDeviceDescriptor,
-		"tc_topology":                   arch.generateTcTopology,
 	}
 
-	target.CustomCallGenerators = map[string]func(g *prog.Gen, meta *prog.Syscall) (*prog.Call, []*prog.Call){
-		"syz_tc_run_scenario": prog.GenerateTcRunScenarioCall,
-	}
+	// Generate TC tree programs (prog/tc_tree.go) for TC-focused configurations.
+	target.TCTreeGenPercent = -1
 
 	target.AuxResources = map[string]bool{
 		"uid":       true,
@@ -392,15 +390,4 @@ func (arch *arch) generateTimespec(g *prog.Gen, typ0 prog.Type, dir prog.Dir, ol
 		arg = prog.MakeGroupArg(typ, dir, []prog.Arg{sec, nsec})
 	}
 	return
-}
-
-func (arch *arch) generateTcTopology(g *prog.Gen, typ prog.Type, dir prog.Dir, old prog.Arg) (
-	arg prog.Arg, calls []*prog.Call) {
-	arrType, ok := typ.(*prog.ArrayType)
-	if !ok {
-		arg = g.GenerateArg(typ, dir, &calls)
-		return arg, calls
-	}
-	arg = prog.GenerateTcTopology(g.Target(), g.Rand(), arrType)
-	return arg, nil
 }

@@ -305,12 +305,6 @@ func (target *Target) Deserialize(data []byte, mode DeserializeMode) (*Prog, err
 			return nil, err
 		}
 	}
-	// Fix syz_tc_run_scenario calls with empty timeline (e.g. from old corpus or external sources).
-	for _, c := range prog.Calls {
-		if c.Meta.Name == syzTcRunScenarioName {
-			EnsureMinimalTimeline(prog.Target, c)
-		}
-	}
 	return prog, nil
 }
 

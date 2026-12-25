@@ -18,7 +18,7 @@ import (
 
 const (
 	// "Recommended" number of calls in programs that we try to aim at during fuzzing.
-	RecommendedCalls = 1
+	RecommendedCalls = 30
 	// "Recommended" max number of calls in programs.
 	// If we receive longer programs from hub/corpus we discard them.
 	MaxCalls = 40
@@ -628,20 +628,6 @@ func (r *randGen) generateParticularCall(s *state, meta *Syscall) (calls []*Call
 }
 
 func (r *randGen) generateParticularCallUnsafe(s *state, meta *Syscall) (calls []*Call) {
-	if r.target.CustomCallGenerators != nil {
-		if gen := r.target.CustomCallGenerators[meta.Name]; gen != nil {
-			g := &Gen{r, s}
-			c, moreCalls := gen(g, meta)
-			if c != nil {
-				if c.Meta.Name == syzTcRunScenarioName {
-					EnsureMinimalTimeline(r.target, c)
-				}
-				moreCalls2, _ := r.patchConditionalFields(c, s)
-				r.target.assignSizesCall(c)
-				return append(append(moreCalls, moreCalls2...), c)
-			}
-		}
-	}
 	c := MakeCall(meta, nil)
 	// KFuzzTest calls restrict mutation and generation. Since calls to
 	// generateParticularCall can be recursive, we save the previous value, and
@@ -654,9 +640,6 @@ func (r *randGen) generateParticularCallUnsafe(s *state, meta *Syscall) (calls [
 		}()
 	}
 	c.Args, calls = r.generateArgs(s, meta.Args, DirIn)
-	if c.Meta.Name == syzTcRunScenarioName {
-		EnsureMinimalTimeline(r.target, c)
-	}
 	moreCalls, _ := r.patchConditionalFields(c, s)
 	r.target.assignSizesCall(c)
 	return append(append(calls, moreCalls...), c)

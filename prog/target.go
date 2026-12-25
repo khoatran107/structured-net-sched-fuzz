@@ -56,12 +56,16 @@ type Target struct {
 	// and optionally any calls that need to be inserted before the arg reference.
 	SpecialTypes map[string]func(g *Gen, typ Type, dir Dir, old Arg) (Arg, []*Call)
 
-	// CustomCallGenerators allows target to generate entire calls with custom logic.
-	// Key is syscall name (e.g. "syz_tc_run_scenario"). If set, used instead of default arg generation.
-	CustomCallGenerators map[string]func(g *Gen, meta *Syscall) (*Call, []*Call)
-
 	// Resources that play auxiliary role, but widely used throughout all syscalls (e.g. pid/uid).
 	AuxResources map[string]bool
+
+	// TCTreeGenPercent controls generation of TC tree programs (see tc_tree.go): the
+	// probability in percent that Generate produces a lowered random TC tree instead of
+	// a random call sequence. It only has effect if the choice table enables
+	// socket$nl_route and sendmsg$nl_route_sched. 0 disables TC tree generation,
+	// a negative value means "auto": 100 for TC-focused choice tables (at most 64
+	// enabled calls), 0 otherwise.
+	TCTreeGenPercent int
 
 	// Additional special invalid pointer values besides NULL to use.
 	SpecialPointers []uint64
@@ -131,16 +135,6 @@ func AllTargets() []*Target {
 		return res[i].Arch < res[j].Arch
 	})
 	return res
-}
-
-// TypeByName returns the type with the given name from the target, or nil if not found.
-func (target *Target) TypeByName(name string) Type {
-	for _, t := range target.Types {
-		if t.Name() == name {
-			return t
-		}
-	}
-	return nil
 }
 
 // Extend extends a target with a new set of syscalls, types, and resources.

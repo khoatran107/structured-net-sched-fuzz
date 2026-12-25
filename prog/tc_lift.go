@@ -1,0 +1,388 @@
+// Copyright 2026 syzkaller project authors. All rights reserved.
+// Use of this source code is governed by Apache 2 LICENSE that can be found in the LICENSE file.
+
+// TC tree lifter: recovers a TCTree from sendmsg$nl_route_sched calls of a program.
+
+package prog
+
+import (
+	"math/rand"
+	"sort"
+)
+
+// TCLift is the result of lifting a TC tree from a program.
+type TCLift struct {
+	// Tree recovered from the program (never nil, may be empty).
+	Tree *TCTree
+	// TreeCalls are indexes of calls that were lifted into the tree.
+	TreeCalls []int
+	// Timeline are indexes of all other calls (in program order).
+	Timeline []int
+	// Sock is the netlink socket resource used by the first tree call (nil if none).
+	Sock *ResultArg
+	// OldHandles maps handles used in the program to nodes of Tree
+	// (qdiscs: maj:0, classes: maj:min). Used to remap handles in timeline calls.
+	OldHandles map[uint32]*TCNode
+}
+
+// tcMsg is a parsed sendmsg$nl_route_sched call.
+type tcMsg struct {
+	op      string
+	flags   uint64
+	fd      *ResultArg
+	ifindex *ResultArg
+	handle  Arg // tcm_handle structs
+	parent  Arg
+	info    Arg
+	attrs   *GroupArg
+}
+
+// parseTCMsg parses a sendmsg$nl_route_sched call, returns nil for other calls
+// or calls with special pointers.
+func (d *tcDesc) parseTCMsg(c *Call) *tcMsg {
+	if c.Meta != d.sendmsg {
+		return nil
+	}
+	msg, ok := tcArgField(c.Args[1], "vec", "addr").(*PointerArg)
+	if !ok || msg.Res == nil {
+		return nil
+	}
+	if ptr, ok := c.Args[1].(*PointerArg); !ok || ptr.Res == nil {
+		return nil
+	}
+	if vec, ok := tcArgField(c.Args[1], "vec").(*PointerArg); !ok || vec.Res == nil {
+		return nil
+	}
+	u, ok := msg.Res.(*UnionArg)
+	if !ok {
+		return nil
+	}
+	m := &tcMsg{op: d.msg.Fields[u.Index].Name}
+	m.fd, _ = c.Args[0].(*ResultArg)
+	m.flags = tcConstVal(tcArgField(u, "flags"))
+	m.ifindex, _ = tcArgField(u, "payload", "ifindex").(*ResultArg)
+	m.handle = tcArgField(u, "payload", "tcm_handle")
+	m.parent = tcArgField(u, "payload", "tcm_parent")
+	m.info = tcArgField(u, "payload", "tcm_info")
+	m.attrs, _ = tcArgField(u, "attrs").(*GroupArg)
+	if m.handle == nil || m.parent == nil || m.attrs == nil {
+		// Not a tcmsg-based message (e.g. RTM_NEWACTION).
+		m.handle, m.parent, m.info = nil, nil, nil
+	}
+	return m
+}
+
+type tcLifter struct {
+	d      *tcDesc
+	t      *TCTree
+	l      *TCLift
+	qdiscs map[uint32]*TCNode // old maj:0 -> qdisc
+	gotDev bool
+}
+
+// LiftTCTree recovers the TC tree from p. Calls that create qdiscs/classes/filters
+// consistent with the tree built so far become tree calls; everything else
+// (other syscalls, deletions, garbage handles, ...) is timeline.
+// The returned tree is normalized with Fix.
+func LiftTCTree(p *Prog) *TCLift {
+	l := &TCLift{
+		Tree:       p.Target.NewTCTree(),
+		OldHandles: make(map[uint32]*TCNode),
+	}
+	d := p.Target.tcDesc()
+	lf := &tcLifter{d: d, t: l.Tree, l: l, qdiscs: make(map[uint32]*TCNode)}
+	for i, c := range p.Calls {
+		if d != nil && lf.lift(c) {
+			l.TreeCalls = append(l.TreeCalls, i)
+		} else {
+			l.Timeline = append(l.Timeline, i)
+		}
+	}
+	if d != nil {
+		l.Tree.Fix()
+	}
+	return l
+}
+
+func (lf *tcLifter) lift(c *Call) bool {
+	m := lf.d.parseTCMsg(c)
+	if m == nil || m.handle == nil || m.fd == nil || m.fd.Res == nil || m.ifindex == nil || m.ifindex.Res != nil {
+		return false
+	}
+	if m.flags&(tcNlmFRequest|tcNlmFCreate) != tcNlmFRequest|tcNlmFCreate {
+		return false
+	}
+	if lf.gotDev && m.ifindex.Val != lf.t.Ifindex {
+		return false
+	}
+	handle, parent := tcHandleVal(m.handle), tcHandleVal(m.parent)
+	var ok bool
+	switch m.op {
+	case "newqdisc":
+		ok = lf.liftQdisc(m, handle, parent)
+	case "newtclass":
+		ok = lf.liftClass(m, handle, parent)
+	case "newtfilter":
+		ok = lf.liftFilter(m, handle, parent)
+	}
+	if ok {
+		if !lf.gotDev {
+			lf.gotDev = true
+			lf.t.Ifindex = m.ifindex.Val
+			lf.l.Sock = m.fd.Res
+		}
+	}
+	return ok
+}
+
+// kindAttr finds the kind options attribute among top-level attrs.
+// Returns the kind options arg (inner union) and other attributes.
+func (lf *tcLifter) kindAttr(m *tcMsg, attrs *UnionType, kindIdx int) (*UnionArg, []Arg) {
+	var kind *UnionArg
+	var extra []Arg
+	for _, e := range m.attrs.Inner {
+		ua, ok := e.(*UnionArg)
+		if !ok || ua.Type() != attrs {
+			continue
+		}
+		if ua.Index == kindIdx {
+			if kind == nil {
+				kind = ua.Option.(*UnionArg)
+			}
+			continue
+		}
+		extra = append(extra, tcCloneArg(ua, lf.t.Ifindex))
+	}
+	return kind, extra
+}
+
+func (lf *tcLifter) ifindex(m *tcMsg) uint64 {
+	if lf.gotDev {
+		return lf.t.Ifindex
+	}
+	return m.ifindex.Val
+}
+
+func (lf *tcLifter) liftQdisc(m *tcMsg, handle, parent uint32) bool {
+	d := lf.d
+	kindArg, extra := lf.kindAttr(m, d.qdiscAttrs, d.qdiscKindAttr)
+	if kindArg == nil {
+		return false
+	}
+	kind := tcKindName(d.qdiscKinds.Fields[kindArg.Index].Type, 0)
+	def := d.qdiscDef(kind)
+	if def == nil || d.qdiscKindIdx[kind] != kindArg.Index {
+		return false
+	}
+	n := &TCNode{Role: TCQdisc, Kind: kind, Options: tcCloneArg(kindArg, lf.ifindex(m)), Extra: extra}
+	switch parent {
+	case tcHRoot:
+		if lf.t.Root != nil || def.Placement == tcIngressOnly || handle&0xffff != 0 ||
+			handle == 0 || handle == tcHIngressMaj || lf.qdiscs[handle] != nil {
+			return false
+		}
+		lf.t.Root = n
+	case tcHIngress:
+		if lf.t.Ingress != nil || def.Placement != tcIngressOnly || handle != 0 && handle != tcHIngressMaj {
+			return false
+		}
+		handle = tcHIngressMaj
+		lf.t.Ingress = n
+	default:
+		if def.Placement != tcAnywhere || handle&0xffff != 0 || handle == 0 ||
+			handle == tcHIngressMaj || lf.qdiscs[handle] != nil {
+			return false
+		}
+		cl := lf.l.OldHandles[parent]
+		if cl == nil || cl.Role != TCClass || len(cl.Children) != 0 {
+			return false
+		}
+		if clDef := tcQdiscDefOf(cl.Kind); clDef.Model == tcClsactHook {
+			return false
+		}
+		n.Parent = cl
+		cl.Children = append(cl.Children, n)
+	}
+	lf.qdiscs[handle] = n
+	lf.l.OldHandles[handle] = n
+	// Create implicit classes.
+	for i := 0; i < tcImplicitClasses(n); i++ {
+		cl := &TCNode{Role: TCClass, Kind: kind, Implicit: true, Parent: n}
+		n.Children = append(n.Children, cl)
+		minor := uint32(i + 1)
+		if def.Model == tcClsactHook {
+			minor = tcHMinIngress + uint32(i)
+		}
+		lf.l.OldHandles[handle|minor] = cl
+	}
+	return true
+}
+
+func (lf *tcLifter) liftClass(m *tcMsg, handle, parent uint32) bool {
+	d := lf.d
+	var parentNode, q *TCNode
+	if parent&0xffff == 0 {
+		q = lf.qdiscs[parent]
+		parentNode = q
+	} else if cl := lf.l.OldHandles[parent]; cl != nil && cl.Role == TCClass {
+		parentNode, q = cl, cl.OwnerQdisc()
+		def := tcQdiscDefOf(q.Kind)
+		if cl.Implicit || !def.Hierarchical || len(cl.Children) != 0 && cl.Children[0].Role == TCQdisc {
+			return false
+		}
+	}
+	if q == nil {
+		return false
+	}
+	def := tcQdiscDefOf(q.Kind)
+	qmaj := lf.qmajor(q)
+	if def.Model != tcClassful || handle&0xffff == 0 ||
+		handle>>16 != 0 && handle&0xffff0000 != qmaj {
+		return false
+	}
+	handle = qmaj | handle&0xffff
+	if lf.l.OldHandles[handle] != nil {
+		return false
+	}
+	kindArg, extra := lf.kindAttr(m, d.classAttrs, d.classKindAttr)
+	n := &TCNode{Role: TCClass, Kind: q.Kind, Extra: extra, Parent: parentNode}
+	if kindArg != nil {
+		if kindArg.Index != d.classKindIdx[q.Kind] {
+			return false
+		}
+		n.Options = tcCloneArg(kindArg, lf.ifindex(m))
+	}
+	parentNode.Children = append(parentNode.Children, n)
+	lf.l.OldHandles[handle] = n
+	return true
+}
+
+func (lf *tcLifter) qmajor(q *TCNode) uint32 {
+	for h, n := range lf.qdiscs {
+		if n == q {
+			return h
+		}
+	}
+	return 0
+}
+
+func (lf *tcLifter) liftFilter(m *tcMsg, handle, parent uint32) bool {
+	d := lf.d
+	owner := lf.l.OldHandles[parent]
+	if owner == nil || !owner.AcceptsFilters() {
+		return false
+	}
+	kindArg, extra := lf.kindAttr(m, d.filterAttrs, d.filterKindAttr)
+	if kindArg == nil {
+		return false
+	}
+	kind := tcKindName(d.filterKinds.Fields[kindArg.Index].Type, 0)
+	if d.filterKindIdx[kind] != kindArg.Index {
+		return false
+	}
+	info := tcHandleVal(m.info)
+	f := &TCFilter{
+		Kind:     kind,
+		Protocol: tcHtons(uint16(info & 0xffff)),
+		Handle:   handle,
+		Options:  tcCloneArg(kindArg, lf.ifindex(m)),
+		Extra:    extra,
+		Owner:    owner,
+	}
+	acts, classids := tcStripFilterOptions(d, kind, f.Options, true)
+	tcAssignSizes(lf.t.Target, f.Options)
+	for _, a := range acts {
+		f.Actions = append(f.Actions, &TCAction{
+			Kind: tcKindName(d.actions.Fields[a.(*UnionArg).Index].Type, 0),
+			Arg:  a,
+		})
+	}
+	if len(classids) != 0 {
+		if cl := lf.l.OldHandles[classids[len(classids)-1]]; cl != nil && cl.Role == TCClass &&
+			cl.OwnerQdisc() == owner.OwnerQdisc() {
+			f.Target = cl
+		}
+	}
+	owner.Filters = append(owner.Filters, f)
+	return true
+}
+
+// RebuildTCProg replaces the tree calls of p (as found by LiftTCTree) with the lowered
+// tree t, keeping all timeline calls. The new tree is inserted at the position of the
+// first old tree call, reusing the old netlink socket. Handles in timeline
+// sendmsg$nl_route_sched calls that refer to nodes still present in t are remapped
+// to the new handles. t is normalized with Fix.
+func RebuildTCProg(rs rand.Source, p *Prog, l *TCLift, t *TCTree) {
+	rebuildTCProg(newRand(p.Target, rs), p, l, t)
+}
+
+func rebuildTCProg(r *randGen, p *Prog, l *TCLift, t *TCTree) {
+	t.Fix()
+	pos := 0
+	if len(l.TreeCalls) != 0 {
+		pos = l.TreeCalls[0]
+	}
+	sock := l.Sock
+	if sock != nil {
+		// The socket must be produced by a call that stays before pos.
+		found := false
+		for _, c := range p.Calls[:pos] {
+			ForeachArg(c, func(arg Arg, _ *ArgCtx) {
+				if arg == sock {
+					found = true
+				}
+			})
+			if c.Ret == sock {
+				found = true
+			}
+		}
+		if !found {
+			sock = nil
+		}
+	}
+	treeCalls := append([]int{}, l.TreeCalls...)
+	sort.Sort(sort.Reverse(sort.IntSlice(treeCalls)))
+	for _, idx := range treeCalls {
+		p.RemoveCall(idx)
+	}
+	s := analyze(nil, nil, p, nil)
+	calls := r.lowerTCTree(s, t, sock)
+	newCalls := append([]*Call{}, p.Calls[:pos]...)
+	newCalls = append(newCalls, calls...)
+	newCalls = append(newCalls, p.Calls[pos:]...)
+	p.Calls = newCalls
+	tcRemapTimeline(p, p.Calls[pos+len(calls):], l.OldHandles, t.AssignHandles())
+}
+
+func tcRemapTimeline(p *Prog, calls []*Call, old map[uint32]*TCNode, newH map[*TCNode]uint32) {
+	d := p.Target.tcDesc()
+	if d == nil {
+		return
+	}
+	remap := func(v uint32) uint32 {
+		if n := old[v]; n != nil {
+			if h, ok := newH[n]; ok {
+				return h
+			}
+			return v
+		}
+		if v&0xffff != 0 {
+			if q := old[v&0xffff0000]; q != nil {
+				if h, ok := newH[q]; ok {
+					return h | v&0xffff
+				}
+			}
+		}
+		return v
+	}
+	for _, c := range calls {
+		m := d.parseTCMsg(c)
+		if m == nil || m.handle == nil {
+			continue
+		}
+		if m.op != "newtfilter" && m.op != "deltfilter" && m.op != "gettfilter" {
+			tcSetHandle(m.handle, remap(tcHandleVal(m.handle)))
+		}
+		tcSetHandle(m.parent, remap(tcHandleVal(m.parent)))
+	}
+}
