@@ -1520,6 +1520,52 @@ static void initialize_tc_netdevices(int sock)
 	netlink_add_neigh(&nlmsg, sock, "tc_veth0", &remote, sizeof(remote), &mac, ETH_ALEN);
 }
 
+#if SYZ_EXECUTOR || SYZ_REPEAT && (SYZ_NET_RESET || __NR_syz_mount_image || __NR_syz_read_part_table) && SYZ_EXECUTOR_USES_FORK_SERVER
+// Removes the root and ingress/clsact qdiscs of dev and brings it up.
+static void reset_tc_netdevice(struct nlmsg* nlmsg, int sock, const char* dev)
+{
+	int ifindex = if_nametoindex(dev);
+	if (!ifindex)
+		return;
+	// TC_H_ROOT and TC_H_INGRESS (== TC_H_CLSACT).
+	unsigned int parents[] = {0xffffffff, 0xfffffff1};
+	for (unsigned i = 0; i < sizeof(parents) / sizeof(parents[0]); i++) {
+		struct tcmsg tcm;
+		memset(&tcm, 0, sizeof(tcm));
+		tcm.tcm_family = AF_UNSPEC;
+		tcm.tcm_ifindex = ifindex;
+		tcm.tcm_parent = parents[i];
+		netlink_init(nlmsg, RTM_DELQDISC, 0, &tcm, sizeof(tcm));
+		netlink_send_ext(nlmsg, sock, 0, NULL, false);
+	}
+	struct ifinfomsg ifi;
+	memset(&ifi, 0, sizeof(ifi));
+	ifi.ifi_index = ifindex;
+	ifi.ifi_flags = ifi.ifi_change = IFF_UP;
+	netlink_init(nlmsg, RTM_NEWLINK, 0, &ifi, sizeof(ifi));
+	netlink_send_ext(nlmsg, sock, 0, NULL, false);
+}
+
+// The network namespace is shared by all tests of a proc. The TC tree fuzzer
+// (prog/tc_tree.go) builds a new tree on lo or tc_veth0 in every test, always with
+// the root handle 1: and NLM_F_EXCL, so qdiscs left by a previous test would make
+// the tree's root fail with EEXIST. Remove them (and undo link down events of the
+// timeline) between tests.
+static void reset_tc_netdevices(void)
+{
+#if SYZ_EXECUTOR
+	if (!flag_net_devices)
+		return;
+#endif
+	int sock = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
+	if (sock == -1)
+		return;
+	reset_tc_netdevice(&nlmsg, sock, "lo");
+	reset_tc_netdevice(&nlmsg, sock, "tc_veth0");
+	close(sock);
+}
+#endif
+
 // We test in a separate namespace, which does not have any network devices initially (even lo).
 // Create/up as many as we can.
 static void initialize_netdevices(void)
@@ -4907,6 +4953,9 @@ static void reset_loop()
 #endif
 #if SYZ_EXECUTOR || SYZ_NET_RESET
 	reset_net_namespace();
+#endif
+#if SYZ_EXECUTOR || SYZ_NET_DEVICES
+	reset_tc_netdevices();
 #endif
 }
 #endif
