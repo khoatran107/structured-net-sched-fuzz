@@ -6,6 +6,7 @@
 package prog
 
 import (
+	"math"
 	"math/rand"
 	"sort"
 )
@@ -23,6 +24,10 @@ type TCLift struct {
 	// OldHandles maps handles used in the program to nodes of Tree
 	// (qdiscs: maj:0, classes: maj:min). Used to remap handles in timeline calls.
 	OldHandles map[uint32]*TCNode
+	// OldFilterHandles maps explicit (non-zero) filter handles used in the program to
+	// filters of Tree. Used to remap SO_MARK values (fw filters match skb->mark against
+	// the filter handle) in timeline calls.
+	OldFilterHandles map[uint32]*TCFilter
 }
 
 // tcMsg is a parsed sendmsg$nl_route_sched call.
@@ -86,8 +91,9 @@ type tcLifter struct {
 // The returned tree is normalized with Fix.
 func LiftTCTree(p *Prog) *TCLift {
 	l := &TCLift{
-		Tree:       p.Target.NewTCTree(),
-		OldHandles: make(map[uint32]*TCNode),
+		Tree:             p.Target.NewTCTree(),
+		OldHandles:       make(map[uint32]*TCNode),
+		OldFilterHandles: make(map[uint32]*TCFilter),
 	}
 	d := p.Target.tcDesc()
 	lf := &tcLifter{d: d, t: l.Tree, l: l, qdiscs: make(map[uint32]*TCNode)}
@@ -289,6 +295,9 @@ func (lf *tcLifter) liftFilter(m *tcMsg, handle, parent uint32) bool {
 		Extra:    extra,
 		Owner:    owner,
 	}
+	if handle != 0 && lf.l.OldFilterHandles[handle] == nil {
+		lf.l.OldFilterHandles[handle] = f
+	}
 	acts, classids := tcStripFilterOptions(d, kind, f.Options, true)
 	tcAssignSizes(lf.t.Target, f.Options)
 	for _, a := range acts {
@@ -309,9 +318,9 @@ func (lf *tcLifter) liftFilter(m *tcMsg, handle, parent uint32) bool {
 
 // RebuildTCProg replaces the tree calls of p (as found by LiftTCTree) with the lowered
 // tree t, keeping all timeline calls. The new tree is inserted at the position of the
-// first old tree call, reusing the old netlink socket. Handles in timeline
-// sendmsg$nl_route_sched calls that refer to nodes still present in t are remapped
-// to the new handles. t is normalized with Fix.
+// first old tree call, reusing the old netlink socket. Values in timeline calls that
+// refer to nodes/filters still present in t are remapped to their new handles (see
+// tcRemapTimeline). t is normalized with Fix.
 func RebuildTCProg(rs rand.Source, p *Prog, l *TCLift, t *TCTree) {
 	rebuildTCProg(newRand(p.Target, rs), p, l, t)
 }
@@ -347,18 +356,28 @@ func rebuildTCProg(r *randGen, p *Prog, l *TCLift, t *TCTree) {
 	}
 	s := analyze(nil, nil, p, nil)
 	calls := r.lowerTCTree(s, t, sock)
+	timeline := append([]*Call{}, p.Calls...)
 	newCalls := append([]*Call{}, p.Calls[:pos]...)
 	newCalls = append(newCalls, calls...)
 	newCalls = append(newCalls, p.Calls[pos:]...)
 	p.Calls = newCalls
-	tcRemapTimeline(p, p.Calls[pos+len(calls):], l.OldHandles, t.AssignHandles())
+	tcRemapTimeline(p, timeline, l, t)
 }
 
-func tcRemapTimeline(p *Prog, calls []*Call, old map[uint32]*TCNode, newH map[*TCNode]uint32) {
+// tcRemapTimeline remaps values in timeline calls that refer to tree objects of the old
+// program (as recorded in l) to the handles the objects have in the rebuilt tree t:
+//   - tcm_handle/tcm_parent of sendmsg$nl_route_sched calls (qdisc/class handles);
+//   - SO_PRIORITY values (skb->priority selects a class/qdisc by handle in
+//     htb/prio/drr/hfsc/qfq/ets/...);
+//   - SO_MARK values (fw filters match skb->mark against the filter handle).
+//
+// Values that don't refer to objects still present in t are left unchanged.
+func tcRemapTimeline(p *Prog, calls []*Call, l *TCLift, t *TCTree) {
 	d := p.Target.tcDesc()
 	if d == nil {
 		return
 	}
+	old, newH := l.OldHandles, t.AssignHandles()
 	remap := func(v uint32) uint32 {
 		if n := old[v]; n != nil {
 			if h, ok := newH[n]; ok {
@@ -375,7 +394,31 @@ func tcRemapTimeline(p *Prog, calls []*Call, old map[uint32]*TCNode, newH map[*T
 		}
 		return v
 	}
+	filters := make(map[*TCFilter]bool)
+	for _, f := range t.Filters() {
+		filters[f] = true
+	}
+	remapMark := func(v uint32) uint32 {
+		if f := l.OldFilterHandles[v]; f != nil && filters[f] && f.Handle != 0 {
+			return f.Handle
+		}
+		return v
+	}
+	soPriority, soMark := tcConst(p.Target, "SO_PRIORITY", 12), tcConst(p.Target, "SO_MARK", 36)
 	for _, c := range calls {
+		if c.Meta.Name == "setsockopt$sock_int" {
+			optval := tlOptval(c)
+			if optval == nil || optval.Val > math.MaxUint32 {
+				continue
+			}
+			switch tcConstVal(c.Args[2]) {
+			case soPriority:
+				optval.Val = uint64(remap(uint32(optval.Val)))
+			case soMark:
+				optval.Val = uint64(remapMark(uint32(optval.Val)))
+			}
+			continue
+		}
 		m := d.parseTCMsg(c)
 		if m == nil || m.handle == nil {
 			continue
@@ -385,4 +428,11 @@ func tcRemapTimeline(p *Prog, calls []*Call, old map[uint32]*TCNode, newH map[*T
 		}
 		tcSetHandle(m.parent, remap(tcHandleVal(m.parent)))
 	}
+}
+
+func tcConst(target *Target, name string, def uint64) uint64 {
+	if v, ok := target.ConstMap[name]; ok {
+		return v
+	}
+	return def
 }
