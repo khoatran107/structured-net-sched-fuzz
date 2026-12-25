@@ -202,3 +202,37 @@ sendmsg$nl_route_sched(r0, &(0x7f0000000200)={0x0, 0x0, &(0x7f0000000240)={&(0x7
 		t.Fatalf("rebuild changed the tree: %v", tcTreeDiff(want, got))
 	}
 }
+
+// TestTCMinimizeKeepsTree checks that corpus minimization keeps the TC tree of a program
+// and does not execute programs with a different tree.
+func TestTCMinimizeKeepsTree(t *testing.T) {
+	target, rs, iters := initTCTest(t)
+	r := newRand(target, rs)
+	enabled := make(map[*Syscall]bool)
+	for _, name := range []string{"socket$nl_route", "sendmsg$nl_route_sched", "socket$inet_udp",
+		"sendto$inet", "setsockopt$sock_int", "socket$packet", "sendto$packet_tc"} {
+		enabled[target.SyscallMap[name]] = true
+	}
+	ct := target.BuildChoiceTable(nil, enabled)
+	for i := 0; i < iters/10+1; i++ {
+		p := target.Generate(rand.NewSource(r.Int63()), RecommendedCalls, ct)
+		want := LiftTCTree(p).Tree.String()
+		if LiftTCTree(p).Tree.Empty() {
+			t.Fatalf("no tree:\n%s", p.Serialize())
+		}
+		calls := 0
+		p1, _ := Minimize(p, -1, MinimizeCorpus, func(p1 *Prog, _ int) bool {
+			calls++
+			if got := LiftTCTree(p1).Tree.String(); got != want {
+				t.Fatalf("executed a program with a changed tree: %v", tcTreeDiff(want, got))
+			}
+			return true
+		})
+		if got := LiftTCTree(p1).Tree.String(); got != want {
+			t.Fatalf("minimization changed the tree: %v", tcTreeDiff(want, got))
+		}
+		if calls == 0 {
+			t.Fatalf("nothing was tried")
+		}
+	}
+}

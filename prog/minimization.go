@@ -55,11 +55,23 @@ func Minimize(p0 *Prog, callIndex0 int, mode MinimizeMode, pred0 func(*Prog, int
 	// Generally we try to avoid generating duplicates, but in some cases they are hard to avoid.
 	// For example, if we have an array with several equal elements, removing them leads to the same program.
 	dedup := make(map[string]bool)
+	// For programs with a TC tree (see tc_tree.go), corpus minimization keeps the tree:
+	// otherwise it reduces trees to single unrelated netlink messages (the tree mutators
+	// then have nothing to work with), and minimization of the large nested netlink
+	// messages costs hundreds of executions per input. Only timeline calls are minimized.
+	keepTree := ""
+	if mode == MinimizeCorpus {
+		keepTree = p0.tcTreeToKeep()
+	}
 	pred := func(p *Prog, callIndex int, what *stat.Val, path string) bool {
 		// Note: path is unused, but is useful for manual debugging.
 		what.Add(1)
 		p.sanitizeFix()
 		p.debugValidate()
+		if keepTree != "" && LiftTCTree(p).Tree.String() != keepTree {
+			// Rejected without execution.
+			return false
+		}
 		id := hash.String(p.Serialize())
 		if _, ok := dedup[id]; !ok {
 			dedup[id] = pred0(p, callIndex)
@@ -82,8 +94,14 @@ func Minimize(p0 *Prog, callIndex0 int, mode MinimizeMode, pred0 func(*Prog, int
 		p0 = resetCallProps(p0, callIndex0, pred)
 
 		// Try to minimize individual calls.
+		treeCalls := make(map[int]bool)
+		if keepTree != "" {
+			for _, idx := range LiftTCTree(p0).TreeCalls {
+				treeCalls[idx] = true
+			}
+		}
 		for i := 0; i < len(p0.Calls); i++ {
-			if p0.Calls[i].Meta.Attrs.NoMinimize {
+			if p0.Calls[i].Meta.Attrs.NoMinimize || treeCalls[i] {
 				continue
 			}
 			ctx := &minimizeArgsCtx{
@@ -523,4 +541,18 @@ func (typ *BufferType) minimize(ctx *minimizeArgsCtx, arg Arg, path string) bool
 		return true
 	}
 	return false
+}
+
+// tcTreeToKeep returns the dump of the program's TC tree that corpus minimization must
+// preserve, or "" if the program has no TC tree or TC tree programs are disabled
+// for the target (Target.TCTreeGenPercent == 0).
+func (p *Prog) tcTreeToKeep() string {
+	if p.Target.TCTreeGenPercent == 0 || !p.hasTCTree() {
+		return ""
+	}
+	l := LiftTCTree(p)
+	if l.Tree.Empty() {
+		return ""
+	}
+	return l.Tree.String()
 }
