@@ -173,3 +173,32 @@ func TestTCRebuildRemapSockopts(t *testing.T) {
 			tested, classChanged, markChanged)
 	}
 }
+
+// TestTCRebuildDanglingHandles checks that timeline handles that don't refer to tree nodes
+// don't start referring to nodes of the rebuilt (renumbered) tree.
+func TestTCRebuildDanglingHandles(t *testing.T) {
+	target, _, _ := initTCTest(t)
+	// htb root 5: and a netem qdisc under the non-existing class 1:1.
+	prog := `r0 = socket$nl_route(0x10, 0x3, 0x0)
+sendmsg$nl_route_sched(r0, &(0x7f0000000000)={0x0, 0x0, &(0x7f0000000040)={&(0x7f0000000080)=@newqdisc={0x30, 0x24, 0x601, 0x0, 0x0, {0x0, 0x0, 0x0, 0x1, {0x0, 0x5}, {0xffff, 0xffff}, {0x0, 0x0}}, [@qdisc_kind_options=@q_htb={{0x8}, {0x4}}]}}, 0x0, 0x0, 0x0}, 0x0)
+sendmsg$nl_route_sched(r0, &(0x7f0000000200)={0x0, 0x0, &(0x7f0000000240)={&(0x7f0000000280)=@newqdisc={0x30, 0x24, 0x601, 0x0, 0x0, {0x0, 0x0, 0x0, 0x1, {0x0, 0x2}, {0x1, 0x1}, {0x0, 0x0}}, [@qdisc_kind_options=@q_netem={{0xa}, {0x4}}]}}, 0x0, 0x0, 0x0}, 0x0)
+`
+	p, err := target.Deserialize([]byte(prog), NonStrict)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l := LiftTCTree(p)
+	want := l.Tree.String()
+	if len(l.TreeCalls) != 1 {
+		t.Fatalf("tree calls %v, want [1]\n%v", l.TreeCalls, want)
+	}
+	RebuildTCProg(rand.NewSource(0), p, l, l.Tree)
+	checkTCProg(t, target, p)
+	m := target.tcDesc().parseTCMsg(p.Calls[len(p.Calls)-1])
+	if parent := tcHandleVal(m.parent); parent>>16 == 1 {
+		t.Fatalf("dangling parent 1:1 was captured by the new root 1:")
+	}
+	if got := LiftTCTree(p).Tree.String(); got != want {
+		t.Fatalf("rebuild changed the tree: %v", tcTreeDiff(want, got))
+	}
+}

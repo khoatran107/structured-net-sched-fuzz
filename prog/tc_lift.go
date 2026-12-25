@@ -371,19 +371,50 @@ func rebuildTCProg(r *randGen, p *Prog, l *TCLift, t *TCTree) {
 //     htb/prio/drr/hfsc/qfq/ets/...);
 //   - SO_MARK values (fw filters match skb->mark against the filter handle).
 //
-// Values that don't refer to objects still present in t are left unchanged.
+// Handles that don't refer to nodes still present in t are moved out of the way of the
+// new handles; other values that don't refer to objects in t are left unchanged.
 func tcRemapTimeline(p *Prog, calls []*Call, l *TCLift, t *TCTree) {
 	d := p.Target.tcDesc()
 	if d == nil {
 		return
 	}
 	old, newH := l.OldHandles, t.AssignHandles()
+	// Values that don't refer to a node of t must not start referring to one because
+	// t is numbered differently (e.g. a delete of a removed 3: must not delete the new 3:,
+	// a class 1:1 of a non-existing 1: must not attach to the new root 1:).
+	// Such majors are moved to unused majors.
+	usedMaj, newMaj := make(map[uint32]bool), make(map[uint32]bool)
+	for v := range old {
+		usedMaj[v>>16] = true
+	}
+	for _, h := range newH {
+		usedMaj[h>>16], newMaj[h>>16] = true, true
+	}
+	freshMaj := make(map[uint32]uint32)
+	nextMaj := uint32(1)
+	dangling := func(v uint32) uint32 {
+		maj := v >> 16
+		if maj == 0 || maj == 0xffff || !newMaj[maj] {
+			return v
+		}
+		if freshMaj[maj] == 0 {
+			for nextMaj < 0xffff && usedMaj[nextMaj] {
+				nextMaj++
+			}
+			if nextMaj == 0xffff {
+				return v
+			}
+			freshMaj[maj] = nextMaj
+			usedMaj[nextMaj] = true
+		}
+		return freshMaj[maj]<<16 | v&0xffff
+	}
 	remap := func(v uint32) uint32 {
 		if n := old[v]; n != nil {
 			if h, ok := newH[n]; ok {
 				return h
 			}
-			return v
+			return dangling(v)
 		}
 		if v&0xffff != 0 {
 			if q := old[v&0xffff0000]; q != nil {
@@ -392,7 +423,7 @@ func tcRemapTimeline(p *Prog, calls []*Call, l *TCLift, t *TCTree) {
 				}
 			}
 		}
-		return v
+		return dangling(v)
 	}
 	filters := make(map[*TCFilter]bool)
 	for _, f := range t.Filters() {
