@@ -45,3 +45,69 @@ tc_action_union [
 # -----------------------------------------------------------------------------
 type tc_topology array[tc_node_header]
 syz_tc_run_scenario(topology ptr[in, tc_topology], topo_cnt len[topology], data_blob ptr[in, array[int8, 0:65536]], blob_len len[data_blob], timeline ptr[in, array[tc_action_union]], time_cnt len[timeline], timeline_blob ptr[in, array[int8, 0:65536]], timeline_len len[timeline_blob])
+
+# -----------------------------------------------------------------------------
+# 4. Timeline traffic variants (prog/tc_timeline.go)
+# -----------------------------------------------------------------------------
+# Typed packets for the TC timeline: traffic is sent through lo (ifindex 1) so that it
+# traverses the egress qdisc tree and the ingress/clsact qdisc of the lifted TC tree.
+
+include <linux/socket.h>
+include <uapi/linux/if_ether.h>
+include <uapi/linux/if_arp.h>
+include <uapi/linux/if_packet.h>
+include <uapi/linux/icmp.h>
+include <uapi/linux/icmpv6.h>
+
+# Raw ethernet frame on an AF_PACKET socket; sll_protocol becomes skb->protocol
+# (ETH_P_ALL lets the kernel parse it from the frame), which is what tc filters match.
+sendto$packet_tc(fd sock_packet, buf ptr[in, eth_packet], len bytesize[buf], f flags[send_flags], addr ptr[in, sockaddr_ll_tc], addrlen len[addr])
+
+sockaddr_ll_tc {
+	sll_family	const[AF_PACKET, int16]
+	sll_protocol	flags[ether_types, int16be]
+	sll_ifindex	ifindex
+	sll_hatype	const[ARPHRD_ETHER, int16]
+	sll_pkttype	int8
+	sll_halen	const[6, int8]
+	sll_addr	mac_addr
+	pad		array[const[0, int8], 2]
+}
+
+# Ping sockets (ping_group_range is set up by the executor) require an echo request
+# header in the payload; the kernel computes the checksum.
+sendto$inet_icmp_tc(fd sock_icmp, buf ptr[in, icmp_echo_tc[ICMP_ECHO]], len bytesize[buf], f flags[send_flags], addr ptr[in, sockaddr_in], addrlen len[addr])
+sendto$inet6_icmp_tc(fd sock_icmp6, buf ptr[in, icmp_echo_tc[ICMPV6_ECHO_REQUEST]], len bytesize[buf], f flags[send_flags], addr ptr[in, sockaddr_in6], addrlen len[addr])
+
+type icmp_echo_tc[TYPE] {
+	type	const[TYPE, int8]
+	code	const[0, int8]
+	csum	const[0, int16]
+	id	int16be
+	seq	int16be
+	data	array[int8, 0:1024]
+} [packed]
+
+# Device events for the TC timeline: RTM_NEWLINK/RTM_SETLINK on an existing device
+# (up/down deactivates/reactivates and resets the qdiscs, mtu/txqueuelen/gso changes).
+# Narrow variant of sendmsg$nl_route: ifla_policy pulls in many unrelated resources.
+
+include <uapi/linux/netlink.h>
+include <uapi/linux/rtnetlink.h>
+include <uapi/linux/if_link.h>
+
+sendmsg$nl_route_tc_link(fd sock_nl_route, msg ptr[in, msghdr_netlink[netlink_msg_route_tc_link]], f flags[send_flags])
+
+netlink_msg_route_tc_link [
+	newlink	netlink_msg[RTM_NEWLINK, ifinfomsg[AF_UNSPEC], ifla_tc_policy]
+	setlink	netlink_msg[RTM_SETLINK, ifinfomsg[AF_UNSPEC], ifla_tc_policy]
+] [varlen]
+
+ifla_tc_policy [
+	IFLA_MTU		nlattr[IFLA_MTU, int32]
+	IFLA_TXQLEN		nlattr[IFLA_TXQLEN, int32]
+	IFLA_CARRIER		nlattr[IFLA_CARRIER, int8]
+	IFLA_GSO_MAX_SEGS	nlattr[IFLA_GSO_MAX_SEGS, int32]
+	IFLA_GSO_MAX_SIZE	nlattr[IFLA_GSO_MAX_SIZE, int32]
+	IFLA_GRO_MAX_SIZE	nlattr[IFLA_GRO_MAX_SIZE, int32]
+] [varlen]

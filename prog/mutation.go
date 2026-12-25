@@ -39,13 +39,18 @@ var DefaultMutateOpts = MutateOpts{
 	MutateArgWeight:  100,
 	RemoveCallWeight: 10,
 
-	TCTreeMutatePercent: DefaultTCTreeMutatePercent,
+	TCTreeMutatePercent:     DefaultTCTreeMutatePercent,
+	TCTimelineMutatePercent: DefaultTCTimelineMutatePercent,
 }
 
-// DefaultTCTreeMutatePercent is the default probability (in percent) that a mutation
-// step on a program containing a TC tree (see hasTCTree) uses the TC tree mutator
-// (mutateTC) instead of the stock operators.
-const DefaultTCTreeMutatePercent = 70
+// Default dispatch of mutation steps on programs containing a TC tree (see hasTCTree):
+// DefaultTCTreeMutatePercent percent of steps use the TC tree mutator (mutateTC),
+// DefaultTCTimelineMutatePercent percent use the TC timeline mutator (mutateTCTimeline),
+// the rest use the stock operators.
+const (
+	DefaultTCTreeMutatePercent     = 45
+	DefaultTCTimelineMutatePercent = 35
+)
 
 // maxMutateIterations bounds the number of mutation steps in a single MutateWithOpts call,
 // so that mutation terminates even if no operator can succeed on the program.
@@ -60,8 +65,12 @@ type MutateOpts struct {
 	MutateArgWeight    int
 	RemoveCallWeight   int
 	// TCTreeMutatePercent is the probability (0-100) that a mutation step on a program
-	// containing a TC tree uses mutateTC. If mutateTC fails, the stock operators are used.
+	// containing a TC tree uses mutateTC (tree dimension).
 	TCTreeMutatePercent int
+	// TCTimelineMutatePercent is the probability (0-100) that a mutation step on a program
+	// containing a TC tree uses mutateTCTimeline (timeline dimension).
+	// If the chosen TC mutator fails, the stock operators are used for the step.
+	TCTimelineMutatePercent int
 }
 
 func (o MutateOpts) weight() int {
@@ -87,11 +96,8 @@ func (p *Prog) MutateWithOpts(rs rand.Source, ncalls int, ct *ChoiceTable, noMut
 	}
 	for stop, ok, iter := false, false, 0; !stop && iter < maxMutateIterations; stop, iter =
 		ok && len(p.Calls) != 0 && r.oneOf(opts.ExpectedIterations), iter+1 {
-		if opts.TCTreeMutatePercent > 0 && p.hasTCTree() && r.Intn(100) < opts.TCTreeMutatePercent {
-			if ok = ctx.mutateTC(); ok {
-				continue
-			}
-			// Fall back to the stock operators if the TC mutator could not do anything.
+		if ctx.mutateTCDispatch(&ok) {
+			continue
 		}
 		val := r.Intn(totalWeight)
 		val -= opts.SquashWeight
@@ -152,6 +158,34 @@ func (p *Prog) hasTCTree() bool {
 		}
 	}
 	return false
+}
+
+// mutateTCDispatch chooses between the TC tree mutator, the TC timeline mutator and the
+// stock operators for a mutation step on a program containing a TC tree.
+// Returns true (and sets *ok) if a TC mutator succeeded; false means the stock
+// operators should be used. Programs without a TC tree consume no randomness here.
+func (ctx *mutator) mutateTCDispatch(ok *bool) bool {
+	opts := ctx.opts
+	if opts.TCTreeMutatePercent <= 0 && opts.TCTimelineMutatePercent <= 0 || !ctx.p.hasTCTree() {
+		return false
+	}
+	// The TC mutators emit socket$nl_route/sendmsg$nl_route_sched calls:
+	// don't use them if the choice table does not allow these calls.
+	d := ctx.p.Target.tcDesc()
+	if d == nil || ctx.ct != nil && (!ctx.ct.Generatable(d.sendmsg.ID) || !ctx.ct.Generatable(d.socket.ID)) {
+		return false
+	}
+	v := ctx.r.Intn(100)
+	switch {
+	case v < opts.TCTreeMutatePercent:
+		*ok = ctx.mutateTC()
+	case v < opts.TCTreeMutatePercent+opts.TCTimelineMutatePercent:
+		*ok = ctx.mutateTCTimeline()
+	default:
+		return false
+	}
+	// Fall back to the stock operators if the TC mutator could not do anything.
+	return *ok
 }
 
 // This function selects a random other program p0 out of the corpus, and
@@ -265,6 +299,12 @@ func (ctx *mutator) mutateArg() bool {
 	if idx < 0 {
 		return false
 	}
+	return ctx.mutateCallArgs(idx)
+}
+
+// mutateCallArgs mutates arguments of call idx.
+func (ctx *mutator) mutateCallArgs(idx int) bool {
+	p, r := ctx.p, ctx.r
 	c := p.Calls[idx]
 	if c.Meta.Attrs.KFuzzTest {
 		tmp := r.genKFuzzTest

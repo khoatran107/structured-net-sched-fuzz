@@ -348,7 +348,8 @@ func TestTCGenerateHook(t *testing.T) {
 		p := target.Generate(rs, RecommendedCalls, ct)
 		checkTCProg(t, target, p)
 		l := LiftTCTree(p)
-		if l.Tree.Empty() || len(l.Timeline) != 1 {
+		// Timeline: the netlink socket plus timeline ops (see tc_timeline.go).
+		if l.Tree.Empty() || len(l.Timeline) == 0 || l.Timeline[0] != 0 {
 			t.Fatalf("expected a TC tree program:\n%s", p.Serialize())
 		}
 	}

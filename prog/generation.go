@@ -15,11 +15,9 @@ func (target *Target) Generate(rs rand.Source, ncalls int, ct *ChoiceTable) *Pro
 	}
 	r := newRand(target, rs)
 	s := newState(target, ct, nil)
-	if calls := r.maybeGenerateTCProg(s, ncalls); calls != nil {
-		for _, c := range calls {
-			s.analyze(c)
-			p.Calls = append(p.Calls, c)
-		}
+	// TC 2D fuzzing: lowered TC tree + timeline ops (see tc_timeline.go).
+	if calls := r.generateTCProgWithTimeline(s, ncalls); calls != nil {
+		p.Calls = calls
 		p.sanitizeFix()
 		p.debugValidate()
 		return p
