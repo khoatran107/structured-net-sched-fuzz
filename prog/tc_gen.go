@@ -87,6 +87,10 @@ func (g *tcGen) qdisc(placement tcPlacement, depth int) *TCNode {
 		if def.Model != tcClassless && def.Model != tcIngressHook && g.budget < 3 && placement != tcIngressOnly {
 			continue
 		}
+		if def.MultiQueue && g.t.Ifindex == 1 {
+			// lo is not a multiqueue device: these kinds are always rejected.
+			continue
+		}
 		defs = append(defs, def)
 		total += g.weight(def, depth)
 	}
@@ -114,6 +118,11 @@ func (g *tcGen) qdiscOfKind(def *tcQdiscDef, depth int) *TCNode {
 	n := &TCNode{Role: TCQdisc, Kind: def.Kind}
 	n.Options = g.options(g.d.qdiscKinds, g.d.qdiscKindIdx[def.Kind], def.Required, def.Forbidden)
 	n.Extra = g.extra(g.d.qdiscAttrs, g.d.qdiscKindAttr, def.Placement == tcIngressOnly)
+	if g.wantSane() {
+		root := depth == 0 && def.Placement != tcIngressOnly
+		n.Extra = tcFilterExtra(n.Extra, def.Kind, root)
+		g.saneQdisc(n, root)
+	}
 	g.budget--
 	switch def.Model {
 	case tcClassful:
@@ -156,6 +165,9 @@ func (g *tcGen) class(q *TCNode, def *tcQdiscDef, depth, classDepth int) *TCNode
 	}
 	if r.oneOf(10) {
 		n.Extra = g.extra(g.d.classAttrs, g.d.classKindAttr, false)
+	}
+	if g.wantSane() {
+		g.saneClass(n)
 	}
 	g.budget--
 	switch {
@@ -298,6 +310,14 @@ func (g *tcGen) filter(owner *TCNode, index int) *TCFilter {
 	if r.oneOf(16) {
 		f.Extra = g.extra(g.d.filterAttrs, g.d.filterKindAttr, false)
 	}
+	ingress := false
+	if q := owner.OwnerQdisc(); q != nil && tcQdiscDefOf(q.Kind).Placement == tcIngressOnly {
+		ingress = true
+	}
+	sane := g.wantSane()
+	if sane {
+		g.saneFilter(f, ingress)
+	}
 	switch {
 	case r.nOutOf(2, 5):
 		f.Protocol = tcEthPAll
@@ -319,9 +339,7 @@ func (g *tcGen) filter(owner *TCNode, index int) *TCFilter {
 	if g.d.filterAct[kind] >= 0 {
 		count := r.biasedRand(4, 4)
 		for i := 0; i < count; i++ {
-			akind := tcPickWeighted(r, tcActionKinds, g.d.actionKindIdx)
-			idx := g.d.actionKindIdx[akind]
-			arg := MakeUnionArg(g.d.actions, DirIn, g.generate(g.d.actions.Fields[idx]), idx)
+			akind, arg := g.action(ingress, sane)
 			tcSetConst(tcArgField(arg, "nla_type"), uint64(i+1))
 			tcAssignSizes(r.target, arg)
 			f.Actions = append(f.Actions, &TCAction{Kind: akind, Arg: arg})
@@ -334,6 +352,34 @@ func (g *tcGen) filter(owner *TCNode, index int) *TCFilter {
 		}
 	}
 	return f
+}
+
+// action generates a random action (tca_actions union arg).
+// Actions of sane filters are always sane (a filter is rejected if any of its
+// actions is rejected), actions of raw filters are sanitized sometimes.
+func (g *tcGen) action(ingress, saneFilter bool) (string, Arg) {
+	sane := saneFilter || g.wantSane()
+	for {
+		kind := tcPickWeighted(g.r, tcActionKinds, g.d.actionKindIdx)
+		idx := g.d.actionKindIdx[kind]
+		arg := MakeUnionArg(g.d.actions, DirIn, g.generate(g.d.actions.Fields[idx]), idx)
+		if !sane || g.saneAction(arg, kind, ingress) {
+			tcAssignSizes(g.r.target, arg)
+			return kind, arg
+		}
+	}
+}
+
+// tcFilterExtra removes top-level attributes the kernel does not accept for the qdisc.
+func tcFilterExtra(extra []Arg, kind string, root bool) []Arg {
+	var res []Arg
+	for _, e := range extra {
+		ua := e.(*UnionArg)
+		if tcExtraAllowed(ua.Type().(*UnionType).Fields[ua.Index].Name, kind, root) {
+			res = append(res, e)
+		}
+	}
+	return res
 }
 
 // tcPickWeighted picks a random key of m (weights) that is present in avail.

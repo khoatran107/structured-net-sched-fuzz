@@ -1238,15 +1238,80 @@ func (c *tcChecker) fixPrioOptions(n *TCNode) {
 	if arg.Val != uint64(bands) && c.fail("prio: bad bands %v", arg.Val) {
 		arg.Val = uint64(bands)
 	}
-	priomap, _ := tcArgField(n.Options, "TCA_OPTIONS", "payload", "priomap").(*GroupArg)
-	if priomap == nil {
-		return
-	}
-	for _, e := range priomap.Inner {
-		if v, ok := e.(*ConstArg); ok && v.Val >= uint64(bands) && c.fail("prio: bad priomap %v", v.Val) {
-			v.Val %= uint64(bands)
+	switch priomap := tcArgField(n.Options, "TCA_OPTIONS", "payload", "priomap").(type) {
+	case *GroupArg:
+		for _, e := range priomap.Inner {
+			if v, ok := e.(*ConstArg); ok && v.Val >= uint64(bands) && c.fail("prio: bad priomap %v", v.Val) {
+				v.Val %= uint64(bands)
+			}
+		}
+	case *DataArg:
+		if priomap.Dir() == DirOut {
+			return
+		}
+		data := priomap.Data()
+		for i, v := range data {
+			if int(v) >= bands && c.fail("prio: bad priomap %v", v) {
+				if c.fix {
+					data = append([]byte{}, data...)
+					data[i] = v % byte(bands)
+					priomap.SetData(data)
+				}
+			}
 		}
 	}
+}
+
+// fixEtsOptions makes ets options consistent with the number of bands:
+// nstrict <= nbands, priomap bands < nbands, at most nbands-nstrict quanta.
+func (c *tcChecker) fixEtsOptions(n *TCNode) {
+	opts := tcPolicyArray(n.Options)
+	if opts == nil {
+		return
+	}
+	bands := uint64(tcImplicitClasses(n))
+	nstrict := uint64(0)
+	if v, ok := tcAttrGet(opts, "TCA_ETS_NSTRICT").(*ConstArg); ok {
+		if v.Val > bands && c.fail("ets: nstrict %v > nbands %v", v.Val, bands) {
+			v.Val %= bands + 1
+		}
+		nstrict = v.Val
+	}
+	if pm, ok := tcAttrGet(opts, "TCA_ETS_PRIOMAP").(*GroupArg); ok {
+		for _, e := range pm.Inner {
+			if v, ok := tcArgField(e, "payload").(*ConstArg); ok && v.Val >= bands &&
+				c.fail("ets: priomap band %v >= %v", v.Val, bands) {
+				v.Val %= bands
+			}
+		}
+		if len(pm.Inner) > tcMaxPrioBands && c.fail("ets: priomap too long") {
+			pm.Inner = pm.Inner[:tcMaxPrioBands]
+		}
+	}
+	if q, ok := tcAttrGet(opts, "TCA_ETS_QUANTA").(*GroupArg); ok {
+		if max := int(bands - nstrict); len(q.Inner) > max && c.fail("ets: %v quanta > %v", len(q.Inner), max) {
+			q.Inner = q.Inner[:max]
+		}
+	}
+}
+
+// tcRouteHandle computes the handle of a route filter from its options
+// (as route4_set_parms does; the kernel rejects other handles).
+func tcRouteHandle(opts Arg) uint32 {
+	arr := tcPolicyArray(opts)
+	h := uint32(0x8000)
+	if v, ok := tcAttrGet(arr, "TCA_ROUTE4_TO").(*ConstArg); ok {
+		h = uint32(v.Val)
+	}
+	switch {
+	case tcAttrGet(arr, "TCA_ROUTE4_FROM") != nil:
+		h |= uint32(tcGet(tcAttrGet(arr, "TCA_ROUTE4_FROM"))) << 16
+	case tcAttrGet(arr, "TCA_ROUTE4_IIF") != nil:
+		h |= (uint32(tcGet(tcAttrGet(arr, "TCA_ROUTE4_IIF"))) | 0x8000) << 16
+	default:
+		h |= 0xFFFF << 16
+	}
+	return h
 }
 
 // checkQdisc checks qdisc n; returns false if n must be removed from the tree.
@@ -1266,6 +1331,12 @@ func (c *tcChecker) checkQdisc(n *TCNode, depth int) bool {
 	c.checkExtra(&n.Extra, c.d.qdiscAttrs, c.d.qdiscKindAttr, what)
 	if def.Kind == "prio" {
 		c.fixPrioOptions(n)
+	}
+	if def.Kind == "ets" {
+		c.fixEtsOptions(n)
+		if c.fix {
+			tcAssignSizes(c.t.Target, n.Options)
+		}
 	}
 	if !def.QdiscFilters && len(n.Filters) != 0 && c.fail("%v: does not accept filters", what) {
 		n.Filters = nil
@@ -1427,6 +1498,17 @@ func (c *tcChecker) checkFilter(f *TCFilter, owner *TCNode, classes map[*TCNode]
 		}
 		tcAssignSizes(c.t.Target, f.Options)
 	}
+	switch f.Kind {
+	case "route":
+		if h := tcRouteHandle(f.Options); f.Handle != h && c.fail("%v: handle %x != %x", what, f.Handle, h) {
+			f.Handle = h
+		}
+	case "fw", "cgroup", "flow":
+		// These kinds can't be created with handle 0.
+		if f.Handle == 0 && c.fail("%v: zero handle", what) {
+			f.Handle = uint32(c.filters)
+		}
+	}
 	if f.Target != nil && !classes[f.Target] && c.fail("%v: target is not a class of the owner qdisc", what) {
 		f.Target = nil
 	}
@@ -1448,10 +1530,63 @@ func (c *tcChecker) checkFilter(f *TCFilter, owner *TCNode, classes map[*TCNode]
 		c.checkDetached(ua, what)
 		actions = append(actions, a)
 	}
+	// Two actions of the same kind in one filter that end up with the same index
+	// (explicitly, or one explicit index equal to the index auto-allocated for an
+	// earlier action with index 0) make tc_new_tfilter replay forever:
+	// tcf_idr_check_alloc returns -EAGAIN for the index reserved by the first one,
+	// and the whole request is replayed. This livelocks the machine with RTNL held.
+	// So actions of a kind that occurs several times in a filter get index 0.
+	kinds := make(map[string]int)
+	for _, a := range actions {
+		kinds[a.Kind]++
+	}
+	for _, a := range actions {
+		if kinds[a.Kind] < 2 {
+			continue
+		}
+		for _, v := range tcActionIndexes(a.Arg) {
+			if v.Val != 0 && c.fail("%v: possibly conflicting %v action index %v", what, a.Kind, v.Val) {
+				v.Val = 0
+			}
+		}
+	}
 	if c.fix {
 		f.Actions = actions
 	}
 	return true
+}
+
+// tcActionIndexes returns the index fields (tc_gen.index or tc_police.index) of the
+// parameter attributes of an action (tca_actions arg).
+func tcActionIndexes(act Arg) []*ConstArg {
+	opts, ok := tcArgField(act, "payload", "TCA_ACT_OPTIONS", "payload").(*GroupArg)
+	if !ok {
+		return nil
+	}
+	attrs := opts.Inner
+	if tcAttrArray(opts) == nil {
+		// police: array[array[police_policy]].
+		attrs = nil
+		for _, inner := range opts.Inner {
+			if arr := tcAttrArray(inner); arr != nil {
+				attrs = append(attrs, arr.Inner...)
+			}
+		}
+	}
+	var res []*ConstArg
+	for _, e := range attrs {
+		if _, ok := e.(*UnionArg); !ok {
+			continue
+		}
+		p := tcAttrPayload(e)
+		for _, path := range [][]string{{"index"}, {"tc_gen", "index"}, {"sel", "tc_gen", "index"}} {
+			if v, ok := tcArgField(p, path...).(*ConstArg); ok {
+				res = append(res, v)
+				break
+			}
+		}
+	}
+	return res
 }
 
 // tcStripFilterOptions finds (and if remove, removes) *_ACT and *_CLASSID attributes
