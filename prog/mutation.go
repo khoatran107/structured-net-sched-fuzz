@@ -9,6 +9,7 @@ import (
 	"math"
 	"math/rand"
 	"sort"
+	"strings"
 
 	"github.com/google/syzkaller/pkg/image"
 )
@@ -32,13 +33,23 @@ var DefaultMutateOpts = MutateOpts{
 	ExpectedIterations: 5,
 	MutateArgCount:     3,
 
-	SquashWeight:     0,
-	SpliceWeight:     0,
-	InsertWeight:     0,
-	MutateArgWeight:  0,
-	RemoveCallWeight: 0,
-	TCMutateWeight:   50, // TC 2D: syz_tc_run_scenario topology/timeline mutations
+	SquashWeight:     50,
+	SpliceWeight:     200,
+	InsertWeight:     100,
+	MutateArgWeight:  100,
+	RemoveCallWeight: 10,
+
+	TCTreeMutatePercent: DefaultTCTreeMutatePercent,
 }
+
+// DefaultTCTreeMutatePercent is the default probability (in percent) that a mutation
+// step on a program containing a TC tree (see hasTCTree) uses the TC tree mutator
+// (mutateTC) instead of the stock operators.
+const DefaultTCTreeMutatePercent = 70
+
+// maxMutateIterations bounds the number of mutation steps in a single MutateWithOpts call,
+// so that mutation terminates even if no operator can succeed on the program.
+const maxMutateIterations = 1000
 
 type MutateOpts struct {
 	ExpectedIterations int
@@ -48,11 +59,13 @@ type MutateOpts struct {
 	InsertWeight       int
 	MutateArgWeight    int
 	RemoveCallWeight   int
-	TCMutateWeight     int // Weight for TC 2D custom mutator (syz_tc_run_scenario).
+	// TCTreeMutatePercent is the probability (0-100) that a mutation step on a program
+	// containing a TC tree uses mutateTC. If mutateTC fails, the stock operators are used.
+	TCTreeMutatePercent int
 }
 
 func (o MutateOpts) weight() int {
-	return o.SquashWeight + o.SpliceWeight + o.InsertWeight + o.MutateArgWeight + o.RemoveCallWeight + o.TCMutateWeight
+	return o.SquashWeight + o.SpliceWeight + o.InsertWeight + o.MutateArgWeight + o.RemoveCallWeight
 }
 
 func (p *Prog) MutateWithOpts(rs rand.Source, ncalls int, ct *ChoiceTable, noMutate map[int]bool,
@@ -60,6 +73,7 @@ func (p *Prog) MutateWithOpts(rs rand.Source, ncalls int, ct *ChoiceTable, noMut
 	if p.isUnsafe {
 		panic("mutation of unsafe programs is not supposed to be done")
 	}
+	totalWeight := opts.weight()
 	r := newRand(p.Target, rs)
 	ncalls = max(ncalls, len(p.Calls))
 	ctx := &mutator{
@@ -71,8 +85,38 @@ func (p *Prog) MutateWithOpts(rs rand.Source, ncalls int, ct *ChoiceTable, noMut
 		corpus:   corpus,
 		opts:     opts,
 	}
-	for stop, ok := false, false; !stop; stop = ok && len(p.Calls) != 0 && r.oneOf(opts.ExpectedIterations) {
-		ok = ctx.mutateTC()
+	for stop, ok, iter := false, false, 0; !stop && iter < maxMutateIterations; stop, iter =
+		ok && len(p.Calls) != 0 && r.oneOf(opts.ExpectedIterations), iter+1 {
+		if opts.TCTreeMutatePercent > 0 && p.hasTCTree() && r.Intn(100) < opts.TCTreeMutatePercent {
+			if ok = ctx.mutateTC(); ok {
+				continue
+			}
+			// Fall back to the stock operators if the TC mutator could not do anything.
+		}
+		val := r.Intn(totalWeight)
+		val -= opts.SquashWeight
+		if val < 0 {
+			// Not all calls have anything squashable,
+			// so this has lower priority in reality.
+			ok = ctx.squashAny()
+			continue
+		}
+		val -= opts.SpliceWeight
+		if val < 0 {
+			ok = ctx.splice()
+			continue
+		}
+		val -= opts.InsertWeight
+		if val < 0 {
+			ok = ctx.insertCall()
+			continue
+		}
+		val -= opts.MutateArgWeight
+		if val < 0 {
+			ok = ctx.mutateArg()
+			continue
+		}
+		ok = ctx.removeCall()
 	}
 	p.sanitizeFix()
 	p.debugValidate()
@@ -91,6 +135,23 @@ type mutator struct {
 	noMutate map[int]bool // Set of IDs of syscalls which should not be mutated.
 	corpus   []*Prog      // The entire corpus, including original program p.
 	opts     MutateOpts
+}
+
+// tcTreeCallPrefixes are the call name prefixes that make up a TC tree.
+// TODO: drop syz_tc_run_scenario once the Go-side TC interpreter has fully replaced it.
+var tcTreeCallPrefixes = []string{"sendmsg$nl_route_sched", "syz_tc_run_scenario"}
+
+// hasTCTree is a cheap check whether the program contains TC tree calls
+// that the TC tree mutator (mutateTC) may operate on.
+func (p *Prog) hasTCTree() bool {
+	for _, c := range p.Calls {
+		for _, prefix := range tcTreeCallPrefixes {
+			if strings.HasPrefix(c.Meta.Name, prefix) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // This function selects a random other program p0 out of the corpus, and
@@ -218,7 +279,7 @@ func (ctx *mutator) mutateArg() bool {
 	updateSizes := true
 	for stop, ok := false, false; !stop; stop = ok && r.oneOf(ctx.opts.MutateArgCount) {
 		ok = true
-		ma := &mutationArgs{target: p.Target, ignoreLengths: c.Meta.Attrs.KFuzzTest, call: c}
+		ma := &mutationArgs{target: p.Target, ignoreLengths: c.Meta.Attrs.KFuzzTest}
 		ForeachArg(c, ma.collectArg)
 		if len(ma.args) == 0 {
 			return false
@@ -554,7 +615,6 @@ type mutationArgs struct {
 	target        *Target
 	ignoreSpecial bool
 	ignoreLengths bool
-	call          *Call // if set, used to skip syz_tc_run_scenario timeline args (4-7)
 	prioSum       float64
 	args          []mutationArg
 	argsBuffer    [16]mutationArg
@@ -575,22 +635,6 @@ const (
 func (ma *mutationArgs) collectArg(arg Arg, ctx *ArgCtx) {
 	ignoreSpecial := ma.ignoreSpecial
 	ma.ignoreSpecial = false
-
-	// Exclude syz_tc_run_scenario timeline args (4-7) from mutateArg; only mutateTC (fuzzTCAction) should mutate them.
-	if ma.call != nil && ma.call.Meta.Name == syzTcRunScenarioName && len(ma.call.Args) >= 8 {
-		for i := 4; i <= 7; i++ {
-			if arg == ma.call.Args[i] {
-				return
-			}
-		}
-		if ctx.Base != nil {
-			for i := 4; i <= 7; i += 2 { // timeline ptr (4), timeline_blob ptr (6)
-				if ctx.Base == ma.call.Args[i] {
-					return
-				}
-			}
-		}
-	}
 
 	typ := arg.Type()
 	prio, stopRecursion := typ.getMutationPrio(ma.target, arg, ignoreSpecial, ma.ignoreLengths)
