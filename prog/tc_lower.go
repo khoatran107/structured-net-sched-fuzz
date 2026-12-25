@@ -14,37 +14,58 @@ import (
 // RTM_NEWQDISC/RTM_NEWTCLASS/RTM_NEWTFILTER messages in topological order.
 // The tree is normalized with Fix first.
 func (target *Target) LowerTCTree(rs rand.Source, t *TCTree) (*Prog, error) {
+	p, _, err := target.LowerTCTreeInfo(rs, t)
+	return p, err
+}
+
+// TCCallOrigin describes which tree element a lowered call creates.
+// Exactly one of Node/Filter is set for tree calls; both are nil for the socket call.
+type TCCallOrigin struct {
+	Node   *TCNode
+	Filter *TCFilter
+}
+
+// LowerTCTreeInfo is like LowerTCTree, but also returns the origin of every call
+// (origins[i] corresponds to p.Calls[i]). Used by tools that analyze kernel acceptance.
+func (target *Target) LowerTCTreeInfo(rs rand.Source, t *TCTree) (*Prog, []TCCallOrigin, error) {
 	if target.tcDesc() == nil {
-		return nil, fmt.Errorf("target %v/%v does not support TC trees", target.OS, target.Arch)
+		return nil, nil, fmt.Errorf("target %v/%v does not support TC trees", target.OS, target.Arch)
 	}
 	r := newRand(target, rs)
 	s := newState(target, nil, nil)
 	p := &Prog{Target: target}
 	t.Fix()
-	for _, c := range r.lowerTCTree(s, t, nil) {
+	calls, origins := r.lowerTCTreeInfo(s, t, nil)
+	for _, c := range calls {
 		s.analyze(c)
 		p.Calls = append(p.Calls, c)
 	}
 	if err := p.validate(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return p, nil
+	return p, origins, nil
 }
 
 type tcLowerer struct {
-	r     *randGen
-	s     *state
-	d     *tcDesc
-	t     *TCTree
-	h     map[*TCNode]uint32
-	sock  *ResultArg
-	calls []*Call
+	r       *randGen
+	s       *state
+	d       *tcDesc
+	t       *TCTree
+	h       map[*TCNode]uint32
+	sock    *ResultArg
+	calls   []*Call
+	origins []TCCallOrigin
 }
 
 // lowerTCTree emits calls for the tree. If sock is nil, a socket$nl_route call is
 // emitted first, otherwise all messages are sent to sock.
 // The tree must be valid (see Fix).
 func (r *randGen) lowerTCTree(s *state, t *TCTree, sock *ResultArg) []*Call {
+	calls, _ := r.lowerTCTreeInfo(s, t, sock)
+	return calls
+}
+
+func (r *randGen) lowerTCTreeInfo(s *state, t *TCTree, sock *ResultArg) ([]*Call, []TCCallOrigin) {
 	d := r.target.tcDesc()
 	t.Relink()
 	l := &tcLowerer{r: r, s: s, d: d, t: t, h: t.AssignHandles(), sock: sock}
@@ -55,6 +76,7 @@ func (r *randGen) lowerTCTree(s *state, t *TCTree, sock *ResultArg) []*Call {
 		}
 		c := MakeCall(d.socket, args)
 		l.calls = append(l.calls, c)
+		l.origins = append(l.origins, TCCallOrigin{})
 		l.sock = c.Ret
 	}
 	if t.Root != nil {
@@ -63,13 +85,14 @@ func (r *randGen) lowerTCTree(s *state, t *TCTree, sock *ResultArg) []*Call {
 	if t.Ingress != nil {
 		l.qdisc(t.Ingress, tcHIngress)
 	}
-	return l.calls
+	return l.calls, l.origins
 }
 
 func (l *tcLowerer) qdisc(n *TCNode, parent uint32) {
 	attrs := []Arg{MakeUnionArg(l.d.qdiscAttrs, DirIn, tcCloneArg(n.Options, l.t.Ifindex), l.d.qdiscKindAttr)}
 	attrs = append(attrs, l.extra(n.Extra)...)
 	l.emit("newqdisc", l.h[n], parent, 0, attrs)
+	l.origins = append(l.origins, TCCallOrigin{Node: n})
 	for _, c := range n.Children {
 		l.class(c)
 	}
@@ -90,6 +113,7 @@ func (l *tcLowerer) class(n *TCNode) {
 		}
 		attrs = append(attrs, l.extra(n.Extra)...)
 		l.emit("newtclass", l.h[n], l.h[n.Parent], 0, attrs)
+		l.origins = append(l.origins, TCCallOrigin{Node: n})
 	}
 	for _, c := range n.Children {
 		if c.Role == TCQdisc {
@@ -128,6 +152,7 @@ func (l *tcLowerer) filters(n *TCNode) {
 		attrs = append(attrs, l.extra(f.Extra)...)
 		info := uint32(i+1)<<16 | uint32(tcHtons(f.Protocol))
 		l.emit("newtfilter", f.Handle, l.h[n], info, attrs)
+		l.origins = append(l.origins, TCCallOrigin{Filter: f})
 	}
 }
 

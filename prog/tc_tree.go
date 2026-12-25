@@ -582,9 +582,53 @@ func tcCloneArg(arg Arg, ifindex uint64) Arg {
 	if arg == nil {
 		return nil
 	}
-	arg = CloneArg(arg)
-	tcDetachArg(arg, ifindex)
-	return arg
+	return tcCloneDetached(arg, ifindex)
+}
+
+// tcCloneDetached deep-copies arg without linking the copy to resources of the
+// source program: unlike CloneArg it never touches the source's ResultArg.uses
+// bookkeeping, so it is safe to call concurrently on shared (corpus) programs.
+// Resource references are replaced with default values (ifindex for ifindex resources).
+func tcCloneDetached(arg Arg, ifindex uint64) Arg {
+	switch a := arg.(type) {
+	case *ConstArg:
+		a1 := *a
+		return &a1
+	case *DataArg:
+		a1 := *a
+		a1.data = append([]byte{}, a.data...)
+		return &a1
+	case *PointerArg:
+		a1 := *a
+		if a.Res != nil {
+			a1.Res = tcCloneDetached(a.Res, ifindex)
+		}
+		return &a1
+	case *GroupArg:
+		a1 := *a
+		a1.Inner = make([]Arg, len(a.Inner))
+		for i, inner := range a.Inner {
+			a1.Inner[i] = tcCloneDetached(inner, ifindex)
+		}
+		return &a1
+	case *UnionArg:
+		a1 := *a
+		a1.Option = tcCloneDetached(a.Option, ifindex)
+		return &a1
+	case *ResultArg:
+		a1 := *a
+		a1.uses = nil
+		if a.Res != nil {
+			a1.Res = nil
+			a1.OpDiv, a1.OpAdd = 0, 0
+			a1.Val = a.Type().(*ResourceType).Default()
+			if tcIsIfindex(a.Type()) {
+				a1.Val = ifindex
+			}
+		}
+		return &a1
+	}
+	panic(fmt.Sprintf("unknown arg %#v", arg))
 }
 
 func tcDetachArg(arg Arg, ifindex uint64) {
