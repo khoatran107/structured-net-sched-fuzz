@@ -205,10 +205,12 @@ type tcQdiscDef struct {
 }
 
 // tcQdiscDefs describes qdisc kinds supported by the tree model.
-// Not included: cbq/atm/dsmark (retired in 6.3), rr (doesn't exist anymore),
-// teql0 (the teql master device exists only in init_net and teql_qdisc_init rejects
-// devices of other network namespaces; the fuzzer runs in its own netns, and lo has
-// a larger hard_header_len than teql0 anyway).
+// Not included: cbq/atm/dsmark (retired in 6.3), rr (doesn't exist anymore).
+// teql0 is included only for its error paths: the teql master device (teql0, the
+// qdisc kind is named after it) exists only in init_net and teql_qdisc_init rejects
+// slaves of other network namespaces with EOPNOTSUPP after its other checks
+// (hard_header_len, ELOOP, root-only). The fuzzer always runs in its own netns, so
+// the qdisc never gets created, and the teql master xmit path is unreachable.
 // Kinds that are not present in the descriptions are ignored.
 var tcQdiscDefs = []*tcQdiscDef{
 	{Kind: "pfifo", Weight: 3},
@@ -232,6 +234,7 @@ var tcQdiscDefs = []*tcQdiscDef{
 	{Kind: "etf", Weight: 3},
 	{Kind: "dualpi2", QdiscFilters: true, Weight: 2},
 	{Kind: "noqueue", Placement: tcRootOnly, Weight: 1},
+	{Kind: "teql0", Placement: tcRootOnly, Weight: 1},
 	{Kind: "red", Model: tcSingle, Required: []string{"TCA_RED_PARMS", "TCA_RED_STAB"}, Weight: 3},
 	{Kind: "sfb", Model: tcSingle, QdiscFilters: true, Weight: 3},
 	{Kind: "cbs", Model: tcSingle, Weight: 2},
