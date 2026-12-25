@@ -83,6 +83,8 @@ type triageJob struct {
 	queue    queue.Executor
 	// Set of calls that gave potential new coverage.
 	calls map[int]*triageCall
+	// Info of the last successful deflake run (call results are recorded in p).
+	lastInfo *flatrpc.ProgInfo
 
 	info *JobInfo
 }
@@ -150,6 +152,9 @@ func (job *triageJob) run(fuzzer *Fuzzer) {
 	if stop {
 		return
 	}
+	// Record call results before p is shared between the goroutines below
+	// (they are copied into minimized versions of p by Clone).
+	setCallResults(job.p, job.lastInfo)
 	var wg sync.WaitGroup
 	for call, info := range job.calls {
 		wg.Add(1)
@@ -254,6 +259,7 @@ func (job *triageJob) deflake(exec func(*queue.Request, ProgFlags) *queue.Result
 		if result.Info == nil {
 			continue // the program has failed
 		}
+		job.lastInfo = result.Info
 		deflakeCall := func(call int, res *flatrpc.CallInfo) {
 			info := job.calls[call]
 			if info == nil {
@@ -371,6 +377,8 @@ func (job *triageJob) minimize(call int, info *triageCall) (*prog.Prog, int) {
 				// The call was not executed or failed.
 				continue
 			}
+			// p1 is owned by Minimize and may become the minimized program.
+			setCallResults(p1, result.Info)
 			thisSignal := getSignalAndCover(p1, result.Info, call1)
 			if mergedSignal.Len() == 0 {
 				mergedSignal = thisSignal
@@ -390,6 +398,37 @@ func (job *triageJob) minimize(call int, info *triageCall) (*prog.Prog, int) {
 		return nil, 0
 	}
 	return p, call
+}
+
+// setCallResults records the results of an execution of p in its calls (prog.Call.Result).
+// The TC tree mutators use them to tell which tree elements the kernel rejected.
+func setCallResults(p *prog.Prog, info *flatrpc.ProgInfo) {
+	if info == nil || len(info.Calls) != len(p.Calls) {
+		return
+	}
+	for i, ci := range info.Calls {
+		var res *prog.CallResult
+		if ci != nil && ci.Flags&flatrpc.CallFlagExecuted != 0 {
+			res = callResult(ci.Error)
+		}
+		p.Calls[i].Result = res
+	}
+}
+
+// callResults are shared results for small errnos (avoids an allocation per call).
+var callResults = func() []prog.CallResult {
+	res := make([]prog.CallResult, 256)
+	for i := range res {
+		res[i].Errno = int32(i)
+	}
+	return res
+}()
+
+func callResult(errno int32) *prog.CallResult {
+	if errno >= 0 && int(errno) < len(callResults) {
+		return &callResults[errno]
+	}
+	return &prog.CallResult{Errno: errno}
 }
 
 func reexecutionSuccess(info *flatrpc.ProgInfo, oldErrno int32, call int) bool {
