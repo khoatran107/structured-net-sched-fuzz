@@ -2,7 +2,16 @@
 # Use of this source code is governed by Apache 2 LICENSE that can be found in the LICENSE file.
 #
 # Typed call variants used by the TC 2D (tree + timeline) fuzzer (prog/tc_tree.go,
-# prog/tc_timeline.go). The TC tree itself is lowered into sendmsg$nl_route_sched calls.
+# prog/tc_timeline.go). The TC tree itself is lowered into syz_tc_nl calls (or
+# sendmsg$nl_route_sched calls if syz_tc_nl is not enabled).
+
+# syz_tc_nl sends one rtnetlink TC message (same arguments as sendmsg$nl_route_sched) with
+# NLM_F_ACK set and reads the kernel's ack (executor/common_linux.h): it returns 0 if the
+# kernel accepted the request and fails with the kernel's errno otherwise, so the call's
+# errno says whether the qdisc/class/filter/action was created (sendmsg on a netlink socket
+# succeeds even if the request is rejected). The fuzzer uses the errnos of tree calls to
+# bias the TC tree mutators (prog/tc_mutate.go). Fails with ETIMEDOUT if no ack arrives.
+syz_tc_nl(fd sock_nl_route, msg ptr[in, msghdr_netlink[netlink_msg_route_sched]], f flags[send_flags])
 
 # Timeline traffic variants (prog/tc_timeline.go).
 # Typed packets for the TC timeline: traffic is sent through lo (ifindex 1) so that it

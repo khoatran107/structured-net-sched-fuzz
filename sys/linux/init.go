@@ -226,7 +226,7 @@ func (arch *arch) neutralize(c *prog.Call, fixStructure bool) error {
 	switch c.Meta.Name {
 	case "setsockopt$EBT_SO_SET_ENTRIES":
 		arch.neutralizeEbtables(c)
-	case "sendmsg$nl_route_sched":
+	case "sendmsg$nl_route_sched", "syz_tc_nl":
 		if tcNeutralizeActionIndexLivelock {
 			arch.target.NeutralizeTCActionIndexes(c)
 		}
@@ -240,7 +240,7 @@ func (arch *arch) neutralize(c *prog.Call, fixStructure bool) error {
 // index equal to the auto-allocated one) make tc_new_tfilter replay the request forever
 // on -EAGAIN from tcf_idr_check_alloc with RTNL held: the machine hangs unkillably.
 // When enabled, indexes of actions of a kind that occurs several times in an action
-// list of sendmsg$nl_route_sched are set to 0 (see prog.Target.NeutralizeTCActionIndexes;
+// list of sendmsg$nl_route_sched/syz_tc_nl are set to 0 (see prog.Target.NeutralizeTCActionIndexes;
 // generated TC trees avoid it in prog/tc_tree.go Fix as well).
 // Reproducers: livelock-prog120.syz (same explicit index) and livelock2-prog210.syz
 // (auto-allocated index) in the syz-tcaccept logs.

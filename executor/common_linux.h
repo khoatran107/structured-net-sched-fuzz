@@ -3046,6 +3046,95 @@ static long syz_genetlink_get_family_id(volatile long name, volatile long sock_a
 }
 #endif
 
+#if SYZ_EXECUTOR || __NR_syz_tc_nl
+#include <errno.h>
+#include <linux/netlink.h>
+#include <poll.h>
+#include <stdbool.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/uio.h>
+
+static uint32 syz_tc_nl_seq;
+
+// syz_tc_nl(fd sock_nl_route, msg ptr[in, msghdr_netlink[netlink_msg_route_sched]], f flags[send_flags])
+// Sends an rtnetlink TC message with NLM_F_ACK and a unique sequence number, then reads
+// the kernel's ack. Returns 0 if the kernel accepted the request, otherwise fails with
+// the kernel's errno (so the fuzzer sees whether the qdisc/class/filter was created).
+// Fails with ETIMEDOUT if no ack arrives within ack_timeout_ms.
+static long syz_tc_nl(volatile long a0, volatile long a1, volatile long a2)
+{
+	// Max time to wait for the ack (rtnetlink handles requests synchronously in
+	// sendmsg, so the ack is normally queued before sendmsg returns).
+	const int ack_timeout_ms = 20;
+	// Max number of received datagrams to look at (unrelated messages are skipped).
+	const int max_recv = 64;
+	int fd = (int)a0;
+	struct msghdr* msg = (struct msghdr*)a1;
+	char buf[4096];
+	// Drop pending messages (e.g. error acks of earlier plain sendmsg calls), so that
+	// the receive queue does not overflow and drop our ack.
+	for (int i = 0; i < max_recv; i++) {
+		if (recv(fd, buf, sizeof(buf), MSG_DONTWAIT) < 0)
+			break;
+	}
+	uint32 seq = 0x7c000000 | (__atomic_add_fetch(&syz_tc_nl_seq, 1, __ATOMIC_RELAXED) & 0xffffff);
+	bool tagged = false;
+	if (msg && msg->msg_iov && msg->msg_iovlen >= 1 && msg->msg_iov[0].iov_base &&
+	    msg->msg_iov[0].iov_len >= sizeof(struct nlmsghdr)) {
+		struct nlmsghdr* hdr = (struct nlmsghdr*)msg->msg_iov[0].iov_base;
+		hdr->nlmsg_flags |= NLM_F_ACK;
+		hdr->nlmsg_seq = seq;
+		tagged = true;
+	}
+	if (sendmsg(fd, msg, (int)a2) < 0)
+		return -1;
+	if (!tagged)
+		return 0;
+	int timeout = ack_timeout_ms;
+	for (int i = 0; i < max_recv; i++) {
+		ssize_t n = recv(fd, buf, sizeof(buf), MSG_DONTWAIT);
+		if (n < 0) {
+			if (errno != EAGAIN && errno != EWOULDBLOCK) {
+				if (errno == ENOBUFS || errno == EINTR)
+					continue; // receive queue overrun, the ack may still be there
+				return -1;
+			}
+			if (timeout <= 0)
+				break;
+			struct pollfd pfd;
+			memset(&pfd, 0, sizeof(pfd));
+			pfd.fd = fd;
+			pfd.events = POLLIN;
+			int res = poll(&pfd, 1, timeout);
+			timeout = 0;
+			if (res <= 0)
+				break;
+			continue;
+		}
+		size_t len = (size_t)n < sizeof(buf) ? (size_t)n : sizeof(buf);
+		for (size_t off = 0; off + sizeof(struct nlmsghdr) <= len;) {
+			struct nlmsghdr* hdr = (struct nlmsghdr*)(buf + off);
+			if (hdr->nlmsg_len < sizeof(struct nlmsghdr) || hdr->nlmsg_len > len - off)
+				break;
+			off += NLMSG_ALIGN(hdr->nlmsg_len);
+			if (hdr->nlmsg_seq != seq ||
+			    (hdr->nlmsg_type != NLMSG_ERROR && hdr->nlmsg_type != NLMSG_DONE) ||
+			    hdr->nlmsg_len < NLMSG_LENGTH(sizeof(int)))
+				continue;
+			int err = *(int*)NLMSG_DATA(hdr);
+			if (err >= 0)
+				return 0;
+			errno = -err;
+			return -1;
+		}
+	}
+	debug("syz_tc_nl: no ack for seq 0x%x\n", seq);
+	errno = ETIMEDOUT;
+	return -1;
+}
+#endif
+
 #if SYZ_EXECUTOR || __NR_syz_mount_image || __NR_syz_read_part_table
 #include "common_zlib.h"
 #include <errno.h>
