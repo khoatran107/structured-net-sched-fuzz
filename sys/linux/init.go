@@ -10,6 +10,7 @@ import (
 
 func InitTarget(target *prog.Target) {
 	arch := &arch{
+		target:                      target,
 		unix:                        targets.MakeUnixNeutralizer(target),
 		clockGettimeSyscall:         target.SyscallMap["clock_gettime"],
 		MREMAP_MAYMOVE:              target.GetConst("MREMAP_MAYMOVE"),
@@ -110,7 +111,8 @@ func InitTarget(target *prog.Target) {
 }
 
 type arch struct {
-	unix *targets.UnixNeutralizer
+	target *prog.Target
+	unix   *targets.UnixNeutralizer
 
 	clockGettimeSyscall *prog.Syscall
 
@@ -224,9 +226,26 @@ func (arch *arch) neutralize(c *prog.Call, fixStructure bool) error {
 	switch c.Meta.Name {
 	case "setsockopt$EBT_SO_SET_ENTRIES":
 		arch.neutralizeEbtables(c)
+	case "sendmsg$nl_route_sched":
+		if tcNeutralizeActionIndexLivelock {
+			arch.target.NeutralizeTCActionIndexes(c)
+		}
 	}
 	return nil
 }
+
+// tcNeutralizeActionIndexLivelock enables neutralization of a kernel livelock in
+// net/sched: two actions of the same kind in one filter's action list (TCA_*_ACT) that
+// resolve to the same action index (the same explicit index, or index 0 plus an explicit
+// index equal to the auto-allocated one) make tc_new_tfilter replay the request forever
+// on -EAGAIN from tcf_idr_check_alloc with RTNL held: the machine hangs unkillably.
+// When enabled, indexes of actions of a kind that occurs several times in an action
+// list of sendmsg$nl_route_sched are set to 0 (see prog.Target.NeutralizeTCActionIndexes;
+// generated TC trees avoid it in prog/tc_tree.go Fix as well).
+// Reproducers: livelock-prog120.syz (same explicit index) and livelock2-prog210.syz
+// (auto-allocated index) in the syz-tcaccept logs.
+// Set to false once the bug is fixed upstream to fuzz explicit action indexes again.
+const tcNeutralizeActionIndexLivelock = true
 
 func neutralizeSchedAttr(a prog.Arg) {
 	switch attr := a.(type) {

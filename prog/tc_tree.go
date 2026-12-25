@@ -1530,30 +1530,86 @@ func (c *tcChecker) checkFilter(f *TCFilter, owner *TCNode, classes map[*TCNode]
 		c.checkDetached(ua, what)
 		actions = append(actions, a)
 	}
-	// Two actions of the same kind in one filter that end up with the same index
-	// (explicitly, or one explicit index equal to the index auto-allocated for an
-	// earlier action with index 0) make tc_new_tfilter replay forever:
-	// tcf_idr_check_alloc returns -EAGAIN for the index reserved by the first one,
-	// and the whole request is replayed. This livelocks the machine with RTNL held.
-	// So actions of a kind that occurs several times in a filter get index 0.
-	kinds := make(map[string]int)
-	for _, a := range actions {
-		kinds[a.Kind]++
+	// Avoid the action index livelock (see tcLivelockActionIndexes).
+	args := make([]Arg, len(actions))
+	for i, a := range actions {
+		args[i] = a.Arg
 	}
-	for _, a := range actions {
-		if kinds[a.Kind] < 2 {
-			continue
-		}
-		for _, v := range tcActionIndexes(a.Arg) {
-			if v.Val != 0 && c.fail("%v: possibly conflicting %v action index %v", what, a.Kind, v.Val) {
-				v.Val = 0
-			}
+	for _, v := range tcLivelockActionIndexes(d, args) {
+		if v.Val != 0 && c.fail("%v: possibly conflicting action index %v", what, v.Val) {
+			v.Val = 0
 		}
 	}
 	if c.fix {
 		f.Actions = actions
 	}
 	return true
+}
+
+// tcLivelockActionIndexes returns the index fields of actions in the action list acts
+// (tca_actions args, e.g. a filter's *_ACT attribute) that must be 0 to avoid a livelock:
+// two actions of the same kind in one list that end up with the same index (explicitly,
+// or one explicit index equal to the index auto-allocated for an earlier action with
+// index 0) make tc_new_tfilter replay forever: tcf_idr_check_alloc returns -EAGAIN for
+// the index reserved by the first one, the whole request is replayed with RTNL held,
+// and the machine hangs in an unkillable state. So the indexes of all actions of a kind
+// that occurs several times in the list are returned.
+func tcLivelockActionIndexes(d *tcDesc, acts []Arg) []*ConstArg {
+	kinds := make(map[string]int)
+	kindOf := func(a Arg) string {
+		ua, ok := a.(*UnionArg)
+		if !ok || ua.Type() != d.actions {
+			return ""
+		}
+		return tcKindName(d.actions.Fields[ua.Index].Type, 0)
+	}
+	for _, a := range acts {
+		if kind := kindOf(a); kind != "" {
+			kinds[kind]++
+		}
+	}
+	var res []*ConstArg
+	for _, a := range acts {
+		if kind := kindOf(a); kind != "" && kinds[kind] > 1 {
+			res = append(res, tcActionIndexes(a)...)
+		}
+	}
+	return res
+}
+
+// NeutralizeTCActionIndexes sets to 0 the indexes of actions that could livelock the
+// kernel (see tcLivelockActionIndexes) in every action list of a sendmsg$nl_route_sched
+// call, except RTM_NEWACTION messages (tcf_action_add bounds its -EAGAIN replays).
+// It is meant to be used by the target's Neutralize callback. Returns true if c was changed.
+// Squashed (ANY) messages are not handled.
+func (target *Target) NeutralizeTCActionIndexes(c *Call) bool {
+	d := target.tcDesc()
+	if d == nil || c.Meta != d.sendmsg {
+		return false
+	}
+	if u, ok := tcArgField(c.Args[1], "vec", "addr").(*PointerArg); ok && u.Res != nil {
+		idx, ok := d.opIdx["newtaction"]
+		if msg, isMsg := u.Res.(*UnionArg); ok && isMsg && msg.Type() == d.msg && msg.Index == idx {
+			return false
+		}
+	}
+	changed := false
+	ForeachArg(c, func(arg Arg, _ *ArgCtx) {
+		g, ok := arg.(*GroupArg)
+		if !ok {
+			return
+		}
+		if at, ok := g.Type().(*ArrayType); !ok || at.Elem != d.actions {
+			return
+		}
+		for _, v := range tcLivelockActionIndexes(d, g.Inner) {
+			if v.Val != 0 {
+				v.Val = 0
+				changed = true
+			}
+		}
+	})
+	return changed
 }
 
 // tcActionIndexes returns the index fields (tc_gen.index or tc_police.index) of the
