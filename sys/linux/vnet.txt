@@ -277,6 +277,8 @@ ipv4_addr [
 	broadcast	const[0xffffffff, int32be]
 # 10.1.1.[0-2] can be used for custom things within the image
 	private		int32be[0xa010100:0xa010102]
+# 172.30.0.2: permanent neighbor of tc_veth0 (initialize_tc_netdevices in executor/common_linux.h)
+	tc_remote	const[0xac1e0002, int32be]
 ] [size[4]]
 
 type ipv4_addr_mask flags[ipv4_addr_mask_vals, int32be]
