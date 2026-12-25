@@ -4,20 +4,27 @@
 // tcreplay replays raw rtnetlink messages produced by syz-tcaccept and reports
 // the kernel's answer (errno + extack message) for every message.
 // Every program runs in a fresh network namespace (like syz-executor with
-// sandbox=none), where only lo (ifindex 1) exists; lo is brought up.
+// sandbox=none), where lo (ifindex 1) is brought up and the multiqueue veth pair
+// tc_veth0 <-> tc_veth1 (8 TX/RX queues, as initialize_tc_netdevices in
+// executor/common_linux.h) is created; messages of tc_veth0 programs get the ifindex
+// of tc_veth0 in tcm_ifindex.
 // With -dev, a 2-queue dummy device "dummy0" is created as well (ifindex 2),
 // similar to the executor's net device setup.
 //
-// Input format (little endian): u32 nprogs, then per program: u32 nmsgs,
-// then per message: u32 len, len bytes.
+// Input format (little endian): u32 nprogs, then per program: u32 nmsgs (the high bit
+// is set for tc_veth0 programs), then per message: u32 len, len bytes.
 // Output: one line per message: "R <prog> <msg> <errno> <extack>".
 //
 // Build: gcc -O2 -static -o tcreplay tcreplay.c
 
 #define _GNU_SOURCE
 #include <errno.h>
+#include <arpa/inet.h>
 #include <linux/if.h>
+#include <linux/if_addr.h>
+#include <linux/neighbour.h>
 #include <linux/netlink.h>
+#include <linux/veth.h>
 #include <linux/rtnetlink.h>
 #include <sched.h>
 #include <stdint.h>
@@ -27,6 +34,9 @@
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <unistd.h>
+
+// net/if.h conflicts with linux/if.h.
+unsigned int if_nametoindex(const char* ifname);
 
 #ifndef NETLINK_EXT_ACK
 #define NETLINK_EXT_ACK 11
@@ -48,17 +58,22 @@ static uint32_t rd32(FILE* f)
 	return v;
 }
 
-static void lo_up(void)
+static void dev_up(const char* name)
 {
 	int s = socket(AF_INET, SOCK_DGRAM, 0);
 	struct ifreq ifr;
 	memset(&ifr, 0, sizeof(ifr));
-	strcpy(ifr.ifr_name, "lo");
+	strcpy(ifr.ifr_name, name);
 	if (ioctl(s, SIOCGIFFLAGS, &ifr) == 0) {
 		ifr.ifr_flags |= IFF_UP;
 		ioctl(s, SIOCSIFFLAGS, &ifr);
 	}
 	close(s);
+}
+
+static void lo_up(void)
+{
+	dev_up("lo");
 }
 
 static int nl_talk(int sock, void* msg, uint32_t len, char* extack, size_t extack_size)
@@ -134,6 +149,93 @@ static void add_dummy(int sock)
 		fprintf(stderr, "add dummy0: %d %s\n", err, ext);
 }
 
+#define NEST_BEGIN(type)                                   \
+	({                                                 \
+		struct nlattr* n = (struct nlattr*)p;      \
+		n->nla_type = (type) | NLA_F_NESTED;       \
+		p += sizeof(*n);                           \
+		n;                                         \
+	})
+#define NEST_END(n) ((n)->nla_len = p - (char*)(n))
+
+// add_tc_veth creates tc_veth0 <-> tc_veth1 with 8 queues, 172.30.0.1/24 on tc_veth0
+// and a permanent neighbor 172.30.0.2 (as the executor does).
+static void add_tc_veth(int sock)
+{
+	struct {
+		struct nlmsghdr h;
+		struct ifinfomsg i;
+		char attrs[512];
+	} req;
+	memset(&req, 0, sizeof(req));
+	req.h.nlmsg_type = RTM_NEWLINK;
+	req.h.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL;
+	char* p = req.attrs;
+	uint32_t q = 8;
+	ATTR(IFLA_IFNAME, "tc_veth0", 9);
+	ATTR(IFLA_NUM_TX_QUEUES, &q, 4);
+	ATTR(IFLA_NUM_RX_QUEUES, &q, 4);
+	struct nlattr* li = NEST_BEGIN(IFLA_LINKINFO);
+	ATTR(IFLA_INFO_KIND, "veth", 4);
+	struct nlattr* data = NEST_BEGIN(IFLA_INFO_DATA);
+	struct nlattr* peer = NEST_BEGIN(VETH_INFO_PEER);
+	p += sizeof(struct ifinfomsg);
+	ATTR(IFLA_IFNAME, "tc_veth1", 9);
+	ATTR(IFLA_NUM_TX_QUEUES, &q, 4);
+	ATTR(IFLA_NUM_RX_QUEUES, &q, 4);
+	NEST_END(peer);
+	NEST_END(data);
+	NEST_END(li);
+	req.h.nlmsg_len = p - (char*)&req;
+	char ext[256];
+	int err = nl_talk(sock, &req, req.h.nlmsg_len, ext, sizeof(ext));
+	if (err)
+		fprintf(stderr, "add tc_veth0: %d %s\n", err, ext);
+	dev_up("tc_veth0");
+	dev_up("tc_veth1");
+	int ifindex = if_nametoindex("tc_veth0");
+
+	struct {
+		struct nlmsghdr h;
+		struct ifaddrmsg a;
+		char attrs[64];
+	} addr;
+	memset(&addr, 0, sizeof(addr));
+	addr.h.nlmsg_type = RTM_NEWADDR;
+	addr.h.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE;
+	addr.a.ifa_family = AF_INET;
+	addr.a.ifa_prefixlen = 24;
+	addr.a.ifa_index = ifindex;
+	p = addr.attrs;
+	struct in_addr local, remote;
+	inet_pton(AF_INET, "172.30.0.1", &local);
+	inet_pton(AF_INET, "172.30.0.2", &remote);
+	ATTR(IFA_LOCAL, &local, 4);
+	ATTR(IFA_ADDRESS, &local, 4);
+	addr.h.nlmsg_len = p - (char*)&addr;
+	if ((err = nl_talk(sock, &addr, addr.h.nlmsg_len, ext, sizeof(ext))))
+		fprintf(stderr, "add tc_veth0 address: %d %s\n", err, ext);
+
+	struct {
+		struct nlmsghdr h;
+		struct ndmsg n;
+		char attrs[64];
+	} neigh;
+	memset(&neigh, 0, sizeof(neigh));
+	neigh.h.nlmsg_type = RTM_NEWNEIGH;
+	neigh.h.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL;
+	neigh.n.ndm_family = AF_INET;
+	neigh.n.ndm_ifindex = ifindex;
+	neigh.n.ndm_state = NUD_PERMANENT;
+	p = neigh.attrs;
+	unsigned char mac[6] = {0xaa, 0xaa, 0x00, 0x00, 0x1e, 0x02};
+	ATTR(NDA_DST, &remote, 4);
+	ATTR(NDA_LLADDR, mac, 6);
+	neigh.h.nlmsg_len = p - (char*)&neigh;
+	if ((err = nl_talk(sock, &neigh, neigh.h.nlmsg_len, ext, sizeof(ext))))
+		fprintf(stderr, "add tc_veth0 neighbor: %d %s\n", err, ext);
+}
+
 int main(int argc, char** argv)
 {
 	int dev = 0;
@@ -166,7 +268,11 @@ int main(int argc, char** argv)
 		setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 		if (dev)
 			add_dummy(sock);
+		add_tc_veth(sock);
+		int veth = if_nametoindex("tc_veth0");
 		uint32_t nmsgs = rd32(f);
+		int on_veth = nmsgs >> 31;
+		nmsgs &= ~(1u << 31);
 		for (uint32_t m = 0; m < nmsgs; m++) {
 			uint32_t len = rd32(f);
 			if (len > sizeof(msg) || fread(msg, 1, len, f) != len) {
@@ -174,6 +280,8 @@ int main(int argc, char** argv)
 				return 1;
 			}
 			struct nlmsghdr* h = (struct nlmsghdr*)msg;
+			if (on_veth && len >= NLMSG_LENGTH(sizeof(struct tcmsg)))
+				((struct tcmsg*)NLMSG_DATA(h))->tcm_ifindex = veth;
 			h->nlmsg_flags |= NLM_F_ACK;
 			h->nlmsg_seq = m + 1;
 			char ext[512];

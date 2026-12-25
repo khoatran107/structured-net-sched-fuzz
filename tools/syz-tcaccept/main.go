@@ -16,6 +16,9 @@
 //	    prints acceptance tables (per qdisc/class/filter/action kind) with the most
 //	    frequent errno/extack messages; -dump role:kind prints a tree with a failure.
 //
+// Programs of trees on tc_veth0 (the executor's 8-queue veth) are replayed with the
+// ifindex of tc_veth0, which tcreplay creates in every namespace like the executor.
+//
 // Rows: "qdisc:K"/"class:K"/"filter:K" are all messages creating such elements,
 // "root-qdisc:K" only top-level qdiscs, "action:K" filters with exactly one action
 // of kind K, "filter-noact:K" filters without actions. "ok%" excludes cascaded
@@ -87,7 +90,8 @@ func gen(args []string) {
 	seed := fs.Int64("seed", 1, "random seed")
 	out := fs.String("out", "tcaccept", "output dir")
 	budget := fs.Int("budget", 0, "tree node budget (0 - random)")
-	ifindex := fs.Uint64("ifindex", 1, "device ifindex")
+	ifindex := fs.Uint64("ifindex", 1, "device ifindex (lo trees)")
+	dev := fs.String("dev", "", "device: lo, veth (tc_veth0) or empty for the generator's choice")
 	fs.Parse(args)
 	target, err := prog.GetTarget("linux", "amd64")
 	check(err)
@@ -99,7 +103,12 @@ func gen(args []string) {
 	var all strings.Builder
 	for i := 0; i < *n; i++ {
 		t := target.GenerateTCTree(rs, *budget)
-		t.Ifindex = *ifindex
+		for *dev == "lo" && t.Dev != prog.TCDevIfindex || *dev == "veth" && t.Dev != prog.TCDevVeth {
+			t = target.GenerateTCTree(rs, *budget)
+		}
+		if t.Dev == prog.TCDevIfindex {
+			t.Ifindex = *ifindex
+		}
 		p, origins, err := target.LowerTCTreeInfo(rs, t)
 		check(err)
 		pm := ProgMeta{Tree: t.String()}
@@ -137,7 +146,13 @@ func gen(args []string) {
 		if len(msgs) != len(pm.Msgs) {
 			check(fmt.Errorf("prog %v: %v messages, %v origins", i, len(msgs), len(pm.Msgs)))
 		}
-		bin = binary.LittleEndian.AppendUint32(bin, uint32(len(msgs)))
+		// The high bit tells tcreplay to put the ifindex of tc_veth0 into tcm_ifindex
+		// (the program resolves it at runtime).
+		hdr := uint32(len(msgs))
+		if t.Dev == prog.TCDevVeth {
+			hdr |= 1 << 31
+		}
+		bin = binary.LittleEndian.AppendUint32(bin, hdr)
 		for _, m := range msgs {
 			bin = binary.LittleEndian.AppendUint32(bin, uint32(len(m)))
 			bin = append(bin, m...)
