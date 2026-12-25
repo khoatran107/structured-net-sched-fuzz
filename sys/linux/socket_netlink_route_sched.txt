@@ -35,6 +35,7 @@ include <uapi/linux/tc_act/tc_vlan.h>
 include <uapi/linux/tc_ematch/tc_em_cmp.h>
 include <uapi/linux/tc_ematch/tc_em_ipt.h>
 include <uapi/linux/tc_ematch/tc_em_meta.h>
+include <uapi/linux/tc_ematch/tc_em_text.h>
 
 sendmsg$nl_route_sched(fd sock_nl_route, msg ptr[in, msghdr_netlink[netlink_msg_route_sched]], f flags[send_flags])
 
@@ -1260,7 +1261,7 @@ tcf_ematch_tree_hdr {
 	progid		const[TCF_EM_PROG_TC, int16]
 }
 
-type nlattr_tca_ematch_tree_list[PAYLOAD] nlattr_tt[int16:14[1:3], 0, 0, PAYLOAD]
+type nlattr_tca_ematch_tree_list[PAYLOAD] nlattr_tt[int16:14[1:8], 0, 0, PAYLOAD]
 
 tca_ematch_tree_list [
 	TCF_EM_CONTAINER	nlattr_tca_ematch_tree_list[tcf_ematch_hdr_t[TCF_EM_CONTAINER, array[int8]]]
@@ -1271,7 +1272,21 @@ tca_ematch_tree_list [
 	TCF_EM_CANID		nlattr_tca_ematch_tree_list[tcf_ematch_hdr_t[TCF_EM_CANID, can_filter]]
 	TCF_EM_IPSET		nlattr_tca_ematch_tree_list[tcf_ematch_hdr_t[TCF_EM_IPSET, xt_set_info]]
 	TCF_EM_IPT		nlattr_tca_ematch_tree_list[tcf_ematch_hdr_t[TCF_EM_IPT, array[em_ipt_policy]]]
+	TCF_EM_TEXT		nlattr_tca_ematch_tree_list[tcf_ematch_hdr_t[TCF_EM_TEXT, tcf_em_text]]
 ] [varlen]
+
+tcf_em_text {
+	algo		string[tcf_em_text_algos, TC_EM_TEXT_ALGOSIZ]
+	from_offset	int16
+	to_offset	int16
+	pattern_len	bytesize[pattern, int16]
+	from_layer	flags[tcf_layers, int8:4]
+	to_layer	flags[tcf_layers, int8:4]
+	pad		const[0, int8]
+	pattern		array[int8, 1:16]
+}
+
+tcf_em_text_algos = "kmp", "bm", "fsm"
 
 type tcf_ematch_hdr[KIND] {
 	matchid	int16

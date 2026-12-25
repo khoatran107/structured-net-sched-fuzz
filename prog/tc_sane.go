@@ -905,8 +905,11 @@ func (g *tcGen) saneFlower(opts *GroupArg) {
 }
 
 // saneEmatches replaces an ematch tree with a valid one (or removes it).
+// The kernel (tcf_em_tree_validate) requires list attribute types 1..n in order,
+// nmatches == n, valid relation flags, container references pointing forward.
+// Trees are added to filters that support them even if the options had none.
 func (g *tcGen) saneEmatches(opts *GroupArg, name string) {
-	if !tcAttrHas(opts, name) || g.r.oneOf(2) {
+	if g.r.oneOf(3) {
 		tcAttrDrop(opts, name)
 		return
 	}
@@ -922,27 +925,100 @@ func (g *tcGen) saneEmatches(opts *GroupArg, name string) {
 		tcAttrDrop(opts, name)
 		return
 	}
-	n := int(g.rng(1, 3))
+	n := 1 + g.r.biasedRand(5, 3)
 	list.Inner = nil
 	u := list.Type().(*ArrayType).Elem.(*UnionType)
-	kinds := []string{"TCF_EM_CMP", "TCF_EM_NBYTE", "TCF_EM_U32"}
+	kinds := []string{"TCF_EM_CMP", "TCF_EM_NBYTE", "TCF_EM_U32", "TCF_EM_META", "TCF_EM_META",
+		"TCF_EM_TEXT", "TCF_EM_TEXT", "TCF_EM_CANID"}
 	for i := 0; i < n; i++ {
-		idx := tcUnionFieldIdx(u, kinds[g.r.Intn(len(kinds))])
+		kind := kinds[g.r.Intn(len(kinds))]
+		if i < n-1 && g.r.oneOf(4) {
+			kind = "TCF_EM_CONTAINER"
+		}
+		idx := tcUnionFieldIdx(u, kind)
 		if idx < 0 {
 			continue
 		}
 		e := MakeUnionArg(u, DirIn, g.generate(u.Fields[idx]), idx)
-		tcSet(e, uint64(len(list.Inner)+1), "nla_type")
-		rel := g.pick(0, 1, 2) // END, AND, OR
-		if len(list.Inner) == n-1 {
-			rel = 0
+		pos := len(list.Inner)
+		tcSet(e, uint64(pos+1), "nla_type")
+		rel := g.pick(1, 1, 2) // AND, OR
+		if i == n-1 {
+			rel = 0 // END
 		}
 		tcSet(e, rel|g.pick(0, 0, 4), "payload", "header", "flags") // TCF_EM_INVERT
+		payload := tcArgField(e, "payload", "payload")
+		switch kind {
+		case "TCF_EM_CONTAINER":
+			// Reference to a later match (in [pos+1, n-1]).
+			ref := uint32(pos + 1 + g.r.Intn(n-1-pos))
+			data := []byte{byte(ref), byte(ref >> 8), byte(ref >> 16), byte(ref >> 24)}
+			if arr := g.resize(payload, 4); arr != nil {
+				tcSetData(arr, data)
+			} else {
+				tcSetData(payload, data)
+			}
+		case "TCF_EM_META":
+			g.saneEmMeta(payload)
+		case "TCF_EM_TEXT":
+			from, to := g.r.Intn(3), g.r.Intn(3)
+			if from > to {
+				from, to = to, from
+			}
+			tcSet(payload, uint64(from), "from_layer")
+			tcSet(payload, uint64(to), "to_layer")
+			fo, tof := tcGet(payload, "from_offset"), tcGet(payload, "to_offset")
+			if from == to && fo > tof {
+				tcSet(payload, tof, "from_offset")
+				tcSet(payload, fo, "to_offset")
+			}
+			if g.r.nOutOf(2, 3) {
+				tcSet(payload, 0, "from_offset")
+				tcSet(payload, uint64(g.pick(64, 128, 1500, 0xffff)), "to_offset")
+			}
+		}
 		list.Inner = append(list.Inner, e)
 	}
 	tcSet(hdr, uint64(len(list.Inner)), "nmatches")
-	if len(list.Inner) == 0 {
+	if len(list.Inner) != n {
+		// A kind is missing in the descriptions: references may be dangling.
 		tcAttrDrop(opts, name)
+	}
+}
+
+// tcMetaIntIDs are meta ids supported for the int type (em_meta.c __meta_ops).
+var tcMetaIntIDs = []uint64{
+	0 /*VALUE*/, 1 /*RANDOM*/, 2, 3, 4 /*LOADAVG*/, 5 /*DEV*/, 6 /*PRIORITY*/, 7, /*PROTOCOL*/
+	8 /*PKTTYPE*/, 9 /*PKTLEN*/, 10 /*DATALEN*/, 11 /*MACLEN*/, 12 /*NFMARK*/, 13, /*TCINDEX*/
+	14 /*RTCLASSID*/, 15 /*RTIIF*/, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29,
+	30, 31, 32, 33, 34, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45 /*SK_**/, 46 /*VLAN_TAG*/, 47, /*RXHASH*/
+}
+
+// saneEmMeta makes a meta ematch (array of meta_policy) comparing an int meta value
+// (skb/socket field) with a constant.
+func (g *tcGen) saneEmMeta(payload Arg) {
+	arr := tcAttrArray(payload)
+	if arr == nil {
+		return
+	}
+	arr.Inner = nil
+	hdr := g.attrSet(arr, "TCA_EM_META_HDR")
+	if hdr == nil {
+		return
+	}
+	const typeInt = 1 << 12
+	tcSet(hdr, typeInt|tcMetaIntIDs[g.r.Intn(len(tcMetaIntIDs))], "left", "kind")
+	tcSet(hdr, typeInt, "right", "kind") // TCF_META_ID_VALUE
+	tcSet(hdr, 0, "left", "shift")
+	tcSet(hdr, 0, "right", "shift")
+	rv := tcAttrArray(g.attrSet(arr, "TCA_EM_META_RVALUE"))
+	if rv == nil {
+		return
+	}
+	rv = g.resize(rv, 1)
+	vu := rv.Type().(*ArrayType).Elem.(*UnionType)
+	if idx := tcUnionFieldIdx(vu, "TCF_META_TYPE_INT"); idx >= 0 {
+		rv.Inner[0] = MakeUnionArg(vu, DirIn, g.generate(vu.Fields[idx]), idx)
 	}
 }
 

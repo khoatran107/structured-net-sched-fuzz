@@ -206,7 +206,9 @@ type tcQdiscDef struct {
 
 // tcQdiscDefs describes qdisc kinds supported by the tree model.
 // Not included: cbq/atm/dsmark (retired in 6.3), rr (doesn't exist anymore),
-// teql (not a netlink-configurable qdisc).
+// teql0 (the teql master device exists only in init_net and teql_qdisc_init rejects
+// devices of other network namespaces; the fuzzer runs in its own netns, and lo has
+// a larger hard_header_len than teql0 anyway).
 // Kinds that are not present in the descriptions are ignored.
 var tcQdiscDefs = []*tcQdiscDef{
 	{Kind: "pfifo", Weight: 3},
@@ -227,7 +229,7 @@ var tcQdiscDefs = []*tcQdiscDef{
 		Forbidden: []string{"TCA_GRED_PARMS", "TCA_GRED_STAB"}, Weight: 2},
 	{Kind: "skbprio", Weight: 2},
 	{Kind: "plug", Weight: 2},
-	{Kind: "etf", Weight: 1},
+	{Kind: "etf", Weight: 3},
 	{Kind: "dualpi2", QdiscFilters: true, Weight: 2},
 	{Kind: "noqueue", Placement: tcRootOnly, Weight: 1},
 	{Kind: "red", Model: tcSingle, Required: []string{"TCA_RED_PARMS", "TCA_RED_STAB"}, Weight: 3},
