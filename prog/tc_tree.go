@@ -328,6 +328,9 @@ var tcActionKinds = map[string]int{
 // tcDesc caches description types used by the TC tree model.
 type tcDesc struct {
 	sendmsg *Syscall // sendmsg$nl_route_sched
+	// ackCall is syz_tc_nl (nil if not described): the same message as sendmsg, but the
+	// call fails with the kernel's errno if the request is rejected (see tc_lower.go).
+	ackCall *Syscall
 	socket  *Syscall // socket$nl_route
 	// ifindexCall is ioctl$sock_SIOCGIFINDEX_tc (nil if not described: no tc_veth0 trees).
 	ifindexCall *Syscall
@@ -385,6 +388,11 @@ func buildTCDesc(target *Target) (ret *tcDesc) {
 	}
 	d.ptrMsg = d.sendmsg.Args[1].Type.(*PtrType)
 	d.msghdr = d.ptrMsg.Elem.(*StructType)
+	if c := target.SyscallMap[tcAckCall]; c != nil && len(c.Args) == 3 {
+		if ptr, ok := c.Args[1].Type.(*PtrType); ok && ptr.Elem == d.msghdr {
+			d.ackCall = c
+		}
+	}
 	d.iovec = tcStructFieldType(d.msghdr, "vec").(*PtrType).Elem.(*StructType)
 	d.msg = tcStructFieldType(d.iovec, "addr").(*PtrType).Elem.(*UnionType)
 	d.opIdx = make(map[string]int)
@@ -1639,12 +1647,12 @@ func tcLivelockActionIndexes(d *tcDesc, acts []Arg) []*ConstArg {
 
 // NeutralizeTCActionIndexes sets to 0 the indexes of actions that could livelock the
 // kernel (see tcLivelockActionIndexes) in every action list of a sendmsg$nl_route_sched
-// call, except RTM_NEWACTION messages (tcf_action_add bounds its -EAGAIN replays).
+// (or syz_tc_nl) call, except RTM_NEWACTION messages (tcf_action_add bounds its -EAGAIN replays).
 // It is meant to be used by the target's Neutralize callback. Returns true if c was changed.
 // Squashed (ANY) messages are not handled.
 func (target *Target) NeutralizeTCActionIndexes(c *Call) bool {
 	d := target.tcDesc()
-	if d == nil || c.Meta != d.sendmsg {
+	if d == nil || !d.isSched(c.Meta) {
 		return false
 	}
 	if u, ok := tcArgField(c.Args[1], "vec", "addr").(*PointerArg); ok && u.Res != nil {

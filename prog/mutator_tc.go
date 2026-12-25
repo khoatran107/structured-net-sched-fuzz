@@ -6,7 +6,7 @@
 package prog
 
 // tcFocusedMaxCalls: in the "auto" mode (Target.TCTreeGenPercent < 0) a choice table
-// that enables sendmsg$nl_route_sched and at most this many calls is considered a
+// that enables syz_tc_nl or sendmsg$nl_route_sched and at most this many calls is considered a
 // TC-focused configuration, and all generated programs are TC tree programs.
 const tcFocusedMaxCalls = 64
 
@@ -18,7 +18,7 @@ func (target *Target) tcTreeGenPercent(ct *ChoiceTable) int {
 		return 0
 	}
 	d := target.tcDesc()
-	if d == nil || !ct.Generatable(d.sendmsg.ID) || !ct.Generatable(d.socket.ID) {
+	if d == nil || !d.schedEnabled(ct) || !ct.Generatable(d.socket.ID) {
 		return 0
 	}
 	if pct < 0 {
@@ -77,11 +77,11 @@ func (ctx *mutator) mutateTC() bool {
 }
 
 // tcCallsEnabled returns true if the TC mutators may emit socket$nl_route and
-// sendmsg$nl_route_sched calls: the target supports TC trees and the choice table
-// (if any) allows generation of these calls.
+// syz_tc_nl/sendmsg$nl_route_sched calls: the target supports TC trees and the choice
+// table (if any) allows generation of these calls.
 func (ctx *mutator) tcCallsEnabled() bool {
 	d := ctx.p.Target.tcDesc()
-	return d != nil && (ctx.ct == nil || ctx.ct.Generatable(d.sendmsg.ID) && ctx.ct.Generatable(d.socket.ID))
+	return d != nil && d.schedEnabled(ctx.ct) && (ctx.ct == nil || ctx.ct.Generatable(d.socket.ID))
 }
 
 // mutateTCTree regenerates a random subtree of t in place.

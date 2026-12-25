@@ -76,7 +76,7 @@ func TestTCTimelineConfig(t *testing.T) {
 
 // tlEmittedCalls are all calls timeline ops may emit.
 var tlEmittedCalls = []string{
-	"socket$nl_route", "sendmsg$nl_route_sched", "sendmsg$nl_route_tc_link",
+	"socket$nl_route", "syz_tc_nl", "sendmsg$nl_route_sched", "sendmsg$nl_route_tc_link",
 	"socket$packet", "sendto$packet_tc",
 	"socket$inet_udp", "sendto$inet", "sendmmsg$inet",
 	"socket$inet6_udp", "sendto$inet6", "sendmmsg$inet6",

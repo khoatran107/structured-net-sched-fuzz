@@ -208,7 +208,7 @@ func TestTCVethMutateRebuild(t *testing.T) {
 				}
 				c := p.Calls[idx]
 				m := target.tcDesc().parseTCMsg(c)
-				if m == nil || m.ifindex == nil || c.Meta.Name != "sendmsg$nl_route_sched" {
+				if m == nil || m.ifindex == nil || !target.tcDesc().isSched(c.Meta) {
 					continue
 				}
 				if l.Tree.Dev == TCDevVeth && m.ifindex.Res == nil && m.ifindex.Val == 1 {

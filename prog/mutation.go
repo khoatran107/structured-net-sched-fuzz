@@ -143,14 +143,14 @@ type mutator struct {
 }
 
 // hasTCTree is a cheap check whether the program contains TC tree calls
-// (sendmsg$nl_route_sched) that the TC tree mutator (mutateTC) may operate on.
+// (sendmsg$nl_route_sched/syz_tc_nl) that the TC tree mutator (mutateTC) may operate on.
 func (p *Prog) hasTCTree() bool {
 	d := p.Target.tcDesc()
 	if d == nil {
 		return false
 	}
 	for _, c := range p.Calls {
-		if c.Meta == d.sendmsg {
+		if d.isSched(c.Meta) {
 			return true
 		}
 	}
@@ -166,7 +166,7 @@ func (ctx *mutator) mutateTCDispatch(ok *bool) bool {
 	if opts.TCTreeMutatePercent <= 0 && opts.TCTimelineMutatePercent <= 0 || !ctx.p.hasTCTree() {
 		return false
 	}
-	// The TC mutators emit socket$nl_route/sendmsg$nl_route_sched calls:
+	// The TC mutators emit socket$nl_route/syz_tc_nl (or sendmsg$nl_route_sched) calls:
 	// don't use them if the choice table does not allow these calls.
 	if !ctx.tcCallsEnabled() {
 		return false
@@ -220,6 +220,7 @@ func (ctx *mutator) squashAny() bool {
 	if !p.Target.isAnyPtr(ptr.arg.Type()) {
 		p.Target.squashPtr(ptr.arg)
 	}
+	ptr.call.Result = nil // the recorded result is stale now
 	var blobs []*DataArg
 	var bases []*PointerArg
 	ForeachSubArg(ptr.arg, func(arg Arg, ctx *ArgCtx) {
@@ -312,6 +313,7 @@ func (ctx *mutator) mutateCallArgs(idx int) bool {
 	if ctx.noMutate[c.Meta.ID] {
 		return false
 	}
+	c.Result = nil // the recorded result is stale now
 	updateSizes := true
 	for stop, ok := false, false; !stop; stop = ok && r.oneOf(ctx.opts.MutateArgCount) {
 		ok = true

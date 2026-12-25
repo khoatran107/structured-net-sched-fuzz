@@ -86,6 +86,9 @@ type tlGen struct {
 	max    int                // max number of calls an op may emit
 	calls  []*Call
 	tg     *tcGen
+	// rejected nodes/filters of the tree (see TCLift.Rejected): ops prefer other targets.
+	rejected        map[*TCNode]bool
+	rejectedFilters map[*TCFilter]bool
 }
 
 func (r *randGen) newTLGen(s *state, l *TCLift, maxCalls int) *tlGen {
@@ -110,7 +113,39 @@ func (r *randGen) newTLGen(s *state, l *TCLift, maxCalls int) *tlGen {
 		dev:    l.DevRes,
 		max:    maxCalls,
 		tg:     r.newTCGen(t, 1),
+
+		rejected:        l.Rejected,
+		rejectedFilters: l.RejectedFilters,
 	}
+}
+
+// pickNode picks a random node of list preferring the nodes the kernel did not reject
+// (ops on nodes that don't exist are mostly wasted, but they exercise error paths).
+func (g *tlGen) pickNode(list []*TCNode) *TCNode {
+	return tcPickAccepted(g.r, list, func(n *TCNode) bool { return g.rejected[n] }, tcAcceptedPercent)
+}
+
+// pickFilter picks a random filter of list preferring the filters the kernel did not reject.
+func (g *tlGen) pickFilter(list []*TCFilter) *TCFilter {
+	return tcPickAccepted(g.r, list, func(f *TCFilter) bool {
+		return g.rejectedFilters[f] || f.Owner != nil && g.rejected[f.Owner]
+	}, tcAcceptedPercent)
+}
+
+// tcPickAccepted picks a random element of list (which must not be empty); with
+// probability pct (in percent) only among elements that are not rejected (if any).
+// Consumes no extra randomness if no element is rejected.
+func tcPickAccepted[T any](r *randGen, list []T, rejected func(T) bool, pct int) T {
+	var ok []T
+	for _, e := range list {
+		if !rejected(e) {
+			ok = append(ok, e)
+		}
+	}
+	if len(ok) != 0 && len(ok) != len(list) && r.Intn(100) < pct {
+		return ok[r.Intn(len(ok))]
+	}
+	return list[r.Intn(len(list))]
 }
 
 // gen runs op and returns the emitted calls, or nil if the op failed.
@@ -544,11 +579,11 @@ func (g *tlGen) priority() uint64 {
 		return uint64(r.Intn(16))
 	}
 	if classes := g.classes(false); len(classes) != 0 && r.nOutOf(3, 5) {
-		return uint64(g.h[tlPick(r, classes)])
+		return uint64(g.h[g.pickNode(classes)])
 	}
 	if g.t.Root != nil && r.oneOf(3) {
 		qdiscs := g.qdiscs()
-		if q := tlPick(r, qdiscs); q != g.t.Ingress {
+		if q := g.pickNode(qdiscs); q != g.t.Ingress {
 			return uint64(g.h[q])
 		}
 	}
@@ -868,7 +903,18 @@ func (g *tlGen) nlSock(fresh bool) *ResultArg {
 	return g.sock
 }
 
-// sched emits sendmsg$nl_route_sched(sock, op{flags, tcmsg{ifindex, handle, parent, info}, attrs}).
+// schedName returns the call a timeline netlink message with flags is sent with:
+// syz_tc_nl (its errno shows the outcome of the request) if it's enabled, except for
+// dumps if sendmsg$nl_route_sched is enabled (syz_tc_nl would read the whole dump).
+func (g *tlGen) schedName(flags uint64) string {
+	const sendmsg = "sendmsg$nl_route_sched"
+	if g.enabled(tcAckCall) && (flags&tlNlmFDump != tlNlmFDump || !g.enabled(sendmsg)) {
+		return tcAckCall
+	}
+	return sendmsg
+}
+
+// sched emits syz_tc_nl/sendmsg$nl_route_sched(sock, op{flags, tcmsg{ifindex, handle, parent, info}, attrs}).
 func (g *tlGen) sched(sock *ResultArg, op string, flags uint64, handle, parent, info uint32, attrs []Arg) *Call {
 	sp := tlNewSpec(false).res("fd", sock).opt("msg.vec.addr", op).
 		val("msg.vec.addr.flags", flags).
@@ -876,7 +922,7 @@ func (g *tlGen) sched(sock *ResultArg, op string, flags uint64, handle, parent, 
 			return MakeGroupArg(typ, dir, attrs)
 		})
 	g.ifindex(sp, "msg.vec.addr.payload.ifindex")
-	c := g.call("sendmsg$nl_route_sched", sp)
+	c := g.call(g.schedName(flags), sp)
 	payload := tcArgField(c.Args[1], "vec", "addr", "payload")
 	tcSetHandle(tcArgField(payload, "tcm_handle"), handle)
 	tcSetHandle(tcArgField(payload, "tcm_parent"), parent)
@@ -885,7 +931,7 @@ func (g *tlGen) sched(sock *ResultArg, op string, flags uint64, handle, parent, 
 }
 
 func (g *tlGen) schedOK(min int) bool {
-	return g.room() >= min && g.enabled("sendmsg$nl_route_sched") &&
+	return g.room() >= min && (g.enabled("sendmsg$nl_route_sched") || g.enabled(tcAckCall)) &&
 		(g.sock != nil || g.enabled("socket$nl_route") && g.room() > min)
 }
 
@@ -904,7 +950,7 @@ func (g *tlGen) opQdiscChange() bool {
 	if len(qdiscs) == 0 || !g.schedOK(1) {
 		return false
 	}
-	n := tlPick(g.r, qdiscs)
+	n := g.pickNode(qdiscs)
 	attrs := []Arg{MakeUnionArg(g.d.qdiscAttrs, DirIn, g.qdiscOptions(n), g.d.qdiscKindAttr)}
 	flags := uint64(tcNlmFRequest)
 	switch v := g.r.Intn(10); {
@@ -938,7 +984,7 @@ func (g *tlGen) opQdiscGraft() bool {
 	case g.t.Root != nil && (len(full) == 0 || r.oneOf(4)):
 		parent, placement = tcHRoot, tcRootOnly
 	case len(full) != 0:
-		parent = g.h[tlPick(r, full)]
+		parent = g.h[g.pickNode(full)]
 	default:
 		return false
 	}
@@ -962,7 +1008,7 @@ func (g *tlGen) opClassChange() bool {
 	if len(classes) == 0 || !g.schedOK(1) {
 		return false
 	}
-	n := tlPick(g.r, classes)
+	n := g.pickNode(classes)
 	idx, ok := g.d.classKindIdx[n.Kind]
 	if !ok {
 		return false
@@ -994,7 +1040,7 @@ func (g *tlGen) opFilterChange() bool {
 		return false
 	}
 	r := g.r
-	f := tlPick(r, filters)
+	f := g.pickFilter(filters)
 	f2 := &TCFilter{
 		Kind:     f.Kind,
 		Protocol: f.Protocol,
@@ -1007,7 +1053,7 @@ func (g *tlGen) opFilterChange() bool {
 	}
 	if q := f.Owner.OwnerQdisc(); q != nil && tcQdiscDefOf(q.Kind).Model != tcClsactHook && r.oneOf(2) {
 		if classes := q.Classes(); len(classes) != 0 {
-			f2.Target = tlPick(r, classes)
+			f2.Target = g.pickNode(classes)
 		}
 	}
 	fake := &TCNode{Role: f.Owner.Role, Kind: f.Owner.Kind, Filters: []*TCFilter{f2}}
@@ -1037,9 +1083,9 @@ func (g *tlGen) opQdiscDel() bool {
 	if len(qdiscs) == 0 || !g.schedOK(1) {
 		return false
 	}
-	n := tlPick(g.r, qdiscs)
+	n := g.pickNode(qdiscs)
 	if len(qdiscs) > 1 && n == g.t.Root && g.r.nOutOf(2, 3) {
-		n = tlPick(g.r, qdiscs)
+		n = g.pickNode(qdiscs)
 	}
 	g.sched(g.nlSock(false), "delqdisc", tcNlmFRequest, g.h[n], g.parentHandle(n), 0, nil)
 	return true
@@ -1051,7 +1097,7 @@ func (g *tlGen) opClassDel() bool {
 	if len(classes) == 0 || !g.schedOK(1) {
 		return false
 	}
-	n := tlPick(g.r, classes)
+	n := g.pickNode(classes)
 	g.sched(g.nlSock(false), "deltclass", tcNlmFRequest, g.h[n], g.h[n.Parent], 0, nil)
 	return true
 }
@@ -1062,7 +1108,7 @@ func (g *tlGen) opFilterDel() bool {
 	if len(filters) == 0 || !g.schedOK(1) {
 		return false
 	}
-	f := tlPick(g.r, filters)
+	f := g.pickFilter(filters)
 	handle, info := tlFilterHandle(f), tlFilterInfo(f)
 	switch v := g.r.Intn(10); {
 	case v < 2:
@@ -1095,7 +1141,7 @@ func (g *tlGen) opChainDel() bool {
 	if len(nodes) == 0 || !g.schedOK(1) {
 		return false
 	}
-	n := tlPick(g.r, nodes)
+	n := g.pickNode(nodes)
 	var attrs []Arg
 	if attr := g.chainAttr(); attr != nil {
 		attrs = append(attrs, attr)
@@ -1112,7 +1158,7 @@ func (g *tlGen) opAction() bool {
 	r := g.r
 	sock := g.nlSock(false)
 	if r.oneOf(3) {
-		g.call("sendmsg$nl_route_sched", tlNewSpec(false).res("fd", sock).opt("msg.vec.addr", "deltaction").
+		g.call(g.schedName(tcNlmFRequest), tlNewSpec(false).res("fd", sock).opt("msg.vec.addr", "deltaction").
 			val("msg.vec.addr.flags", tcNlmFRequest).rand("msg.vec.addr.attrs"))
 		return true
 	}
@@ -1140,7 +1186,7 @@ func (g *tlGen) opAction() bool {
 		}
 		return MakeGroupArg(typ, dir, acts)
 	})
-	g.call("sendmsg$nl_route_sched", sp)
+	g.call(g.schedName(flags), sp)
 	return true
 }
 
@@ -1157,37 +1203,37 @@ func (g *tlGen) opDump() bool {
 	case v < 5:
 		var parent uint32
 		if qdiscs := g.qdiscs(); len(qdiscs) != 0 && r.nOutOf(2, 3) {
-			parent = g.h[tlPick(r, qdiscs)]
+			parent = g.h[g.pickNode(qdiscs)]
 		}
 		g.sched(sock, "gettclass", tcNlmFRequest|tlNlmFDump, 0, parent, 0, nil)
 	case v < 7:
 		var parent uint32
 		if nodes := g.filterNodes(); len(nodes) != 0 && r.nOutOf(3, 4) {
-			parent = g.h[tlPick(r, nodes)]
+			parent = g.h[g.pickNode(nodes)]
 		}
 		g.sched(sock, "gettfilter", tcNlmFRequest|tlNlmFDump, 0, parent, 0, nil)
 	case v < 8:
 		var parent uint32
 		if nodes := g.filterNodes(); len(nodes) != 0 {
-			parent = g.h[tlPick(r, nodes)]
+			parent = g.h[g.pickNode(nodes)]
 		}
 		g.sched(sock, "getchain", tcNlmFRequest|tlNlmFDump, 0, parent, 0, nil)
 	case v < 9:
-		g.call("sendmsg$nl_route_sched", tlNewSpec(false).res("fd", sock).opt("msg.vec.addr", "gettaction").
+		g.call(g.schedName(tcNlmFRequest|tlNlmFDump), tlNewSpec(false).res("fd", sock).opt("msg.vec.addr", "gettaction").
 			val("msg.vec.addr.flags", tcNlmFRequest|tlNlmFDump).rand("msg.vec.addr.attrs"))
 	case v < 11:
 		qdiscs := g.qdiscs()
 		if len(qdiscs) == 0 {
 			return false
 		}
-		n := tlPick(r, qdiscs)
+		n := g.pickNode(qdiscs)
 		g.sched(sock, "getqdisc", tcNlmFRequest, g.h[n], g.parentHandle(n), 0, nil)
 	default:
 		filters := g.t.Filters()
 		if len(filters) == 0 {
 			return false
 		}
-		f := tlPick(r, filters)
+		f := g.pickFilter(filters)
 		g.sched(sock, "gettfilter", tcNlmFRequest, tlFilterHandle(f), g.h[f.Owner], tlFilterInfo(f), nil)
 	}
 	return true
@@ -1533,7 +1579,7 @@ func (ctx *mutator) tlRetarget(l *TCLift, start int) bool {
 
 func (g *tlGen) retargetable(c *Call) bool {
 	switch c.Meta.Name {
-	case "sendmsg$nl_route_sched":
+	case "sendmsg$nl_route_sched", tcAckCall:
 		m := g.d.parseTCMsg(c)
 		return m != nil && m.handle != nil
 	case "setsockopt$sock_int", "setsockopt$inet_int", "setsockopt$inet6_int":
@@ -1598,7 +1644,7 @@ func (g *tlGen) retarget(c *Call) bool {
 		if len(qdiscs) == 0 {
 			return false
 		}
-		n := tlPick(r, qdiscs)
+		n := g.pickNode(qdiscs)
 		known := false
 		for _, h := range g.h {
 			if h == tcHandleVal(m.handle) {
@@ -1608,7 +1654,7 @@ func (g *tlGen) retarget(c *Call) bool {
 		if m.op == "newqdisc" && m.flags&tcNlmFCreate != 0 && !known {
 			// Graft of a new qdisc: move it to another slot.
 			if classes := g.classes(false); len(classes) != 0 && r.nOutOf(3, 4) {
-				tcSetHandle(m.parent, g.h[tlPick(r, classes)])
+				tcSetHandle(m.parent, g.h[g.pickNode(classes)])
 			} else {
 				tcSetHandle(m.parent, tcHRoot)
 			}
@@ -1621,7 +1667,7 @@ func (g *tlGen) retarget(c *Call) bool {
 		if len(classes) == 0 {
 			return false
 		}
-		n := tlPick(r, classes)
+		n := g.pickNode(classes)
 		tcSetHandle(m.handle, g.h[n])
 		tcSetHandle(m.parent, g.h[n.Parent])
 	case "newtfilter", "deltfilter", "gettfilter":
@@ -1629,7 +1675,7 @@ func (g *tlGen) retarget(c *Call) bool {
 		if len(filters) == 0 {
 			return false
 		}
-		f := tlPick(r, filters)
+		f := g.pickFilter(filters)
 		if tcHandleVal(m.handle) != 0 || m.op == "newtfilter" {
 			tcSetHandle(m.handle, tlFilterHandle(f))
 		}
@@ -1642,7 +1688,7 @@ func (g *tlGen) retarget(c *Call) bool {
 		if len(nodes) == 0 {
 			return false
 		}
-		tcSetHandle(m.parent, g.h[tlPick(r, nodes)])
+		tcSetHandle(m.parent, g.h[g.pickNode(nodes)])
 	default:
 		return false
 	}

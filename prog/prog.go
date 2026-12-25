@@ -79,6 +79,18 @@ type Call struct {
 	Ret     *ResultArg
 	Props   CallProps
 	Comment string
+	// Result is the execution result of the call recorded by the fuzzer when the program
+	// was triaged into the corpus (nil if unknown). It is not serialized, it is copied by
+	// Clone and dropped when the call's arguments are mutated. The TC tree mutators use
+	// it to tell which tree elements the kernel rejected (see tc_lift.go).
+	Result *CallResult
+}
+
+// CallResult is the result of an execution of a call. It is immutable and may be shared
+// between clones of a call.
+type CallResult struct {
+	// Errno is the error code of the call, 0 if the call succeeded.
+	Errno int32
 }
 
 func MakeCall(meta *Syscall, args []Arg) *Call {

@@ -62,7 +62,7 @@ type Target struct {
 	// TCTreeGenPercent controls generation of TC tree programs (see tc_tree.go): the
 	// probability in percent that Generate produces a lowered random TC tree instead of
 	// a random call sequence. It only has effect if the choice table enables
-	// socket$nl_route and sendmsg$nl_route_sched. 0 disables TC tree generation,
+	// socket$nl_route and syz_tc_nl or sendmsg$nl_route_sched. 0 disables TC tree generation,
 	// a negative value means "auto": 100 for TC-focused choice tables (at most 64
 	// enabled calls), 0 otherwise.
 	TCTreeGenPercent int

@@ -1,7 +1,7 @@
 // Copyright 2026 syzkaller project authors. All rights reserved.
 // Use of this source code is governed by Apache 2 LICENSE that can be found in the LICENSE file.
 
-// TC tree interpreter: lowers a TCTree into real sendmsg$nl_route_sched calls.
+// TC tree interpreter: lowers a TCTree into real syz_tc_nl (or sendmsg$nl_route_sched) calls.
 
 package prog
 
@@ -14,6 +14,8 @@ import (
 // LowerTCTree lowers the tree into a new program: socket$nl_route (followed by
 // ioctl$sock_SIOCGIFINDEX_tc for tc_veth0 trees, its result is used as tcm_ifindex)
 // followed by RTM_NEWQDISC/RTM_NEWTCLASS/RTM_NEWTFILTER messages in topological order.
+// The messages are sent with syz_tc_nl (whose errno says whether the kernel accepted
+// the message) if the target describes it, with sendmsg$nl_route_sched otherwise.
 // The tree is normalized with Fix first.
 func (target *Target) LowerTCTree(rs rand.Source, t *TCTree) (*Prog, error) {
 	p, _, err := target.LowerTCTreeInfo(rs, t)
@@ -48,6 +50,46 @@ func (target *Target) LowerTCTreeInfo(rs rand.Source, t *TCTree) (*Prog, []TCCal
 	return p, origins, nil
 }
 
+// tcAckCall is the pseudo-syscall that sends a TC message like sendmsg$nl_route_sched
+// (same arguments), but waits for the kernel's ack and fails with the kernel's errno
+// if the request is rejected (executor/common_linux.h).
+const tcAckCall = "syz_tc_nl"
+
+// tcAckTimeout is the errno of syz_tc_nl if no ack arrived (ETIMEDOUT): the outcome
+// of the request is unknown.
+const tcAckTimeout = 110
+
+// isSched returns true for calls that send netlink_msg_route_sched messages
+// (sendmsg$nl_route_sched and syz_tc_nl).
+func (d *tcDesc) isSched(meta *Syscall) bool {
+	return meta != nil && (meta == d.sendmsg || meta == d.ackCall)
+}
+
+// schedCall returns the call TC messages are emitted with: syz_tc_nl if it's described
+// and enabled in ct (nil means all calls are enabled), sendmsg$nl_route_sched otherwise.
+func (d *tcDesc) schedCall(ct *ChoiceTable) *Syscall {
+	if d.ackCall != nil && (ct == nil || ct.Generatable(d.ackCall.ID)) {
+		return d.ackCall
+	}
+	return d.sendmsg
+}
+
+// schedEnabled returns true if ct (nil means all calls) enables a call TC messages
+// can be sent with.
+func (d *tcDesc) schedEnabled(ct *ChoiceTable) bool {
+	return ct == nil || ct.Generatable(d.sendmsg.ID) || d.ackCall != nil && ct.Generatable(d.ackCall.ID)
+}
+
+// TCCallRejected returns true if c is a TC message call whose execution result is known
+// and says that the kernel rejected the request (see Call.Result). Results of
+// sendmsg$nl_route_sched calls say nothing: sendmsg succeeds even if the kernel
+// rejects the request.
+func (target *Target) TCCallRejected(c *Call) bool {
+	d := target.tcDesc()
+	return d != nil && d.ackCall != nil && c.Meta == d.ackCall && c.Result != nil &&
+		c.Result.Errno != 0 && c.Result.Errno != tcAckTimeout
+}
+
 type tcLowerer struct {
 	r       *randGen
 	s       *state
@@ -56,6 +98,7 @@ type tcLowerer struct {
 	h       map[*TCNode]uint32
 	sock    *ResultArg
 	dev     *ResultArg // ifindex resource of tc_veth0 (TCDevVeth trees)
+	meta    *Syscall   // the call messages are sent with (see tcDesc.schedCall)
 	calls   []*Call
 	origins []TCCallOrigin
 }
@@ -73,7 +116,7 @@ func (r *randGen) lowerTCTree(s *state, t *TCTree, sock, dev *ResultArg) ([]*Cal
 func (r *randGen) lowerTCTreeInfo(s *state, t *TCTree, sock, dev *ResultArg) ([]*Call, []TCCallOrigin, *ResultArg) {
 	d := r.target.tcDesc()
 	t.Relink()
-	l := &tcLowerer{r: r, s: s, d: d, t: t, h: t.AssignHandles(), sock: sock}
+	l := &tcLowerer{r: r, s: s, d: d, t: t, h: t.AssignHandles(), sock: sock, meta: d.schedCall(s.ct)}
 	if l.sock == nil {
 		args := make([]Arg, len(d.socket.Args))
 		for i, f := range d.socket.Args {
@@ -243,9 +286,13 @@ func tcHtons(v uint16) uint16 {
 	return v<<8 | v>>8
 }
 
-// emit appends sendmsg$nl_route_sched(sock, {..., op{flags, tcmsg{handle, parent, info}, attrs}}, 0).
+// emit appends syz_tc_nl/sendmsg$nl_route_sched(sock, {..., op{flags, tcmsg{handle, parent, info}, attrs}}, 0).
 func (l *tcLowerer) emit(op string, handle, parent, info uint32, attrs []Arg) {
 	d := l.d
+	meta := l.meta
+	if meta == nil {
+		meta = d.schedCall(l.s.ct)
+	}
 	idx := d.opIdx[op]
 	msgType := d.msg.Fields[idx].Type.(*StructType)
 	nl := l.defaultArg(msgType, DirIn).(*GroupArg)
@@ -268,10 +315,9 @@ func (l *tcLowerer) emit(op string, handle, parent, info uint32, attrs []Arg) {
 	msghdr := l.makeStruct(d.msghdr, DirIn, map[string]Arg{
 		"vec": l.alloc(tcStructFieldType(d.msghdr, "vec").(*PtrType), iovec),
 	})
-	meta := d.sendmsg
 	c := MakeCall(meta, []Arg{
 		MakeResultArg(meta.Args[0].Type, DirIn, l.sock, 0),
-		l.alloc(d.ptrMsg, msghdr),
+		l.alloc(meta.Args[1].Type.(*PtrType), msghdr),
 		meta.Args[2].DefaultArg(DirIn),
 	})
 	l.r.target.assignSizesCall(c)

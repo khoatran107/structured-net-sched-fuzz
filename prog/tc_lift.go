@@ -1,7 +1,7 @@
 // Copyright 2026 syzkaller project authors. All rights reserved.
 // Use of this source code is governed by Apache 2 LICENSE that can be found in the LICENSE file.
 
-// TC tree lifter: recovers a TCTree from sendmsg$nl_route_sched calls of a program.
+// TC tree lifter: recovers a TCTree from syz_tc_nl/sendmsg$nl_route_sched calls of a program.
 
 package prog
 
@@ -35,9 +35,25 @@ type TCLift struct {
 	// filters of Tree. Used to remap SO_MARK values (fw filters match skb->mark against
 	// the filter handle) in timeline calls.
 	OldFilterHandles map[uint32]*TCFilter
+	// Rejected are the nodes (with their implicit classes) and filters created by tree
+	// calls that the kernel rejected according to the recorded call results (see
+	// Call.Result and Target.TCCallRejected). Empty if the results are unknown.
+	// Actions of rejected filters are considered rejected as well.
+	Rejected        map[*TCNode]bool
+	RejectedFilters map[*TCFilter]bool
 }
 
-// tcMsg is a parsed sendmsg$nl_route_sched call.
+// rejectedFilter returns true if f (or the node it is attached to) is rejected.
+func (l *TCLift) rejectedFilter(f *TCFilter) bool {
+	return l.RejectedFilters[f] || f.Owner != nil && l.Rejected[f.Owner]
+}
+
+// HasRejected returns true if some tree element is known to be rejected.
+func (l *TCLift) HasRejected() bool {
+	return len(l.Rejected)+len(l.RejectedFilters) != 0
+}
+
+// tcMsg is a parsed sendmsg$nl_route_sched/syz_tc_nl call.
 type tcMsg struct {
 	op      string
 	flags   uint64
@@ -49,10 +65,10 @@ type tcMsg struct {
 	attrs   *GroupArg
 }
 
-// parseTCMsg parses a sendmsg$nl_route_sched call, returns nil for other calls
+// parseTCMsg parses a sendmsg$nl_route_sched/syz_tc_nl call, returns nil for other calls
 // or calls with special pointers.
 func (d *tcDesc) parseTCMsg(c *Call) *tcMsg {
-	if c.Meta != d.sendmsg {
+	if !d.isSched(c.Meta) {
 		return nil
 	}
 	msg, ok := tcArgField(c.Args[1], "vec", "addr").(*PointerArg)
@@ -93,6 +109,9 @@ type tcLifter struct {
 	// devNames maps ifindex resources produced by ioctl$sock_SIOCGIFINDEX_tc
 	// to the device names.
 	devNames map[*ResultArg]string
+	// The node or filter created by the last lifted call.
+	lastNode   *TCNode
+	lastFilter *TCFilter
 }
 
 // LiftTCTree recovers the TC tree from p. Calls that create qdiscs/classes/filters
@@ -104,6 +123,8 @@ func LiftTCTree(p *Prog) *TCLift {
 		Tree:             p.Target.NewTCTree(),
 		OldHandles:       make(map[uint32]*TCNode),
 		OldFilterHandles: make(map[uint32]*TCFilter),
+		Rejected:         make(map[*TCNode]bool),
+		RejectedFilters:  make(map[*TCFilter]bool),
 	}
 	d := p.Target.tcDesc()
 	lf := &tcLifter{d: d, t: l.Tree, l: l, qdiscs: make(map[uint32]*TCNode),
@@ -114,6 +135,9 @@ func LiftTCTree(p *Prog) *TCLift {
 		}
 		if d != nil && lf.lift(c) {
 			l.TreeCalls = append(l.TreeCalls, i)
+			if p.Target.TCCallRejected(c) {
+				lf.markRejected()
+			}
 		} else {
 			l.Timeline = append(l.Timeline, i)
 		}
@@ -126,7 +150,25 @@ func LiftTCTree(p *Prog) *TCLift {
 	return l
 }
 
+// markRejected marks the element created by the last lifted call as rejected.
+func (lf *tcLifter) markRejected() {
+	if f := lf.lastFilter; f != nil {
+		lf.l.RejectedFilters[f] = true
+	}
+	if n := lf.lastNode; n != nil {
+		lf.l.Rejected[n] = true
+		if n.Role == TCQdisc {
+			for _, c := range n.Children {
+				if c.Implicit {
+					lf.l.Rejected[c] = true
+				}
+			}
+		}
+	}
+}
+
 func (lf *tcLifter) lift(c *Call) bool {
+	lf.lastNode, lf.lastFilter = nil, nil
 	m := lf.d.parseTCMsg(c)
 	if m == nil || m.handle == nil || m.fd == nil || m.fd.Res == nil || m.ifindex == nil {
 		return false
@@ -240,6 +282,7 @@ func (lf *tcLifter) liftQdisc(m *tcMsg, handle, parent uint32) bool {
 	}
 	lf.qdiscs[handle] = n
 	lf.l.OldHandles[handle] = n
+	lf.lastNode = n
 	// Create implicit classes.
 	for i := 0; i < tcImplicitClasses(n); i++ {
 		cl := &TCNode{Role: TCClass, Kind: kind, Implicit: true, Parent: n}
@@ -289,6 +332,7 @@ func (lf *tcLifter) liftClass(m *tcMsg, handle, parent uint32) bool {
 	}
 	parentNode.Children = append(parentNode.Children, n)
 	lf.l.OldHandles[handle] = n
+	lf.lastNode = n
 	return true
 }
 
@@ -342,6 +386,7 @@ func (lf *tcLifter) liftFilter(m *tcMsg, handle, parent uint32) bool {
 		}
 	}
 	owner.Filters = append(owner.Filters, f)
+	lf.lastFilter = f
 	return true
 }
 
@@ -460,7 +505,7 @@ func tcDevArgs(d *tcDesc, c *Call) []*ResultArg {
 		}
 	}
 	switch c.Meta.Name {
-	case "sendmsg$nl_route_sched":
+	case "sendmsg$nl_route_sched", tcAckCall:
 		if m := d.parseTCMsg(c); m != nil && m.ifindex != nil {
 			res = append(res, m.ifindex)
 		}
@@ -474,7 +519,7 @@ func tcDevArgs(d *tcDesc, c *Call) []*ResultArg {
 
 // tcRemapTimeline remaps values in timeline calls that refer to tree objects of the old
 // program (as recorded in l) to the handles the objects have in the rebuilt tree t:
-//   - tcm_handle/tcm_parent of sendmsg$nl_route_sched calls (qdisc/class handles);
+//   - tcm_handle/tcm_parent of sendmsg$nl_route_sched/syz_tc_nl calls (qdisc/class handles);
 //   - SO_PRIORITY values (skb->priority selects a class/qdisc by handle in
 //     htb/prio/drr/hfsc/qfq/ets/...);
 //   - SO_MARK values (fw filters match skb->mark against the filter handle).

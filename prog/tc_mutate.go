@@ -46,6 +46,19 @@ var tcMutateOps = []*tcMutateOp{
 	{"dev", 4, (*tcMut).switchDev},
 }
 
+// tcRepairOp fixes a tree element that the kernel rejected (see repair). It's chosen with
+// weight tcRepairWeight (in addition to tcMutateOps) if the program has recorded call
+// results that say that some tree calls were rejected (see TCLift.Rejected).
+var tcRepairOp = &tcMutateOp{"repair", tcRepairWeight, (*tcMut).repair}
+
+const tcRepairWeight = 30
+
+// tcAcceptedPercent is the probability (in percent) that a mutation (or timeline op) that
+// picks a tree element as a donor or as a target considers only the elements the kernel
+// did not reject (if the results are known and there are such elements). Rejected
+// material is still used sometimes: error paths matter too.
+const tcAcceptedPercent = 80
+
 var tcMutateOpsWeight = func() int {
 	total := 0
 	for _, op := range tcMutateOps {
@@ -64,7 +77,7 @@ const tcMutateAttempts = 8
 func (ctx *mutator) mutateTCTreeOps(op *tcMutateOp, attempts int) bool {
 	p, r := ctx.p, ctx.r
 	d := p.Target.tcDesc()
-	if d == nil || ctx.noMutate[d.sendmsg.ID] {
+	if d == nil || ctx.noMutate[d.schedCall(ctx.ct).ID] {
 		return false
 	}
 	l := LiftTCTree(p)
@@ -79,7 +92,8 @@ func (ctx *mutator) mutateTCTreeOps(op *tcMutateOp, attempts int) bool {
 	}
 	t := l.Tree
 	vethOK := p.Target.tcVethEnabled(ctx.ct)
-	m := &tcMut{r: r, d: d, t: t, corpus: ctx.corpus, maxCalls: maxCalls, vethOK: vethOK}
+	m := &tcMut{r: r, d: d, t: t, corpus: ctx.corpus, maxCalls: maxCalls, vethOK: vethOK,
+		rejected: l.Rejected, rejectedFilters: l.RejectedFilters}
 	if t.Empty() {
 		t1 := r.generateTCTreeDev(0, vethOK)
 		t.Dev, t.Root, t.Ingress = t1.Dev, t1.Root, t1.Ingress
@@ -114,10 +128,54 @@ type tcMut struct {
 	corpus   []*Prog
 	maxCalls int
 	vethOK   bool // trees may be moved to tc_veth0
+	// Nodes/filters of t created by calls the kernel rejected (see TCLift.Rejected),
+	// may be nil. Repaired elements are removed from the maps.
+	rejected        map[*TCNode]bool
+	rejectedFilters map[*TCFilter]bool
+}
+
+func (m *tcMut) isRejected(n *TCNode) bool {
+	return m.rejected[n]
+}
+
+func (m *tcMut) isRejectedFilter(f *TCFilter) bool {
+	return m.rejectedFilters[f] || f.Owner != nil && m.rejected[f.Owner]
+}
+
+// hasRejected returns true if some element of the tree is known to be rejected.
+func (m *tcMut) hasRejected() bool {
+	for _, n := range m.t.Nodes() {
+		if m.rejected[n] {
+			return true
+		}
+	}
+	for _, f := range m.t.Filters() {
+		if m.isRejectedFilter(f) {
+			return true
+		}
+	}
+	return false
+}
+
+// pickNode picks a random node of list (not empty), preferring nodes the kernel accepted.
+func (m *tcMut) pickNode(list []*TCNode) *TCNode {
+	return tcPickAccepted(m.r, list, m.isRejected, tcAcceptedPercent)
+}
+
+// pickFilter picks a random filter of list (not empty), preferring filters the kernel accepted.
+func (m *tcMut) pickFilter(list []*TCFilter) *TCFilter {
+	return tcPickAccepted(m.r, list, m.isRejectedFilter, tcAcceptedPercent)
 }
 
 func (m *tcMut) chooseOp() *tcMutateOp {
-	v := m.r.Intn(tcMutateOpsWeight)
+	total := tcMutateOpsWeight
+	if len(m.rejected)+len(m.rejectedFilters) != 0 && m.hasRejected() {
+		total += tcRepairOp.weight
+	}
+	v := m.r.Intn(total)
+	if v >= tcMutateOpsWeight {
+		return tcRepairOp
+	}
 	for _, op := range tcMutateOps {
 		if v -= op.weight; v < 0 {
 			return op
@@ -158,7 +216,9 @@ func (m *tcMut) finish() bool {
 
 // donor returns a tree for crossover: lifted from a random corpus program,
 // or freshly generated if there is no corpus (or no TC programs in it).
-func (m *tcMut) donor() *TCTree {
+// The lift carries the rejected elements of the donor tree (if the corpus program
+// has recorded call results).
+func (m *tcMut) donor() *TCLift {
 	r := m.r
 	for i := 0; i < 5 && len(m.corpus) != 0; i++ {
 		p := m.corpus[r.Intn(len(m.corpus))]
@@ -168,10 +228,16 @@ func (m *tcMut) donor() *TCTree {
 		// Lift from a clone: lifting temporarily touches resource uses of the program,
 		// and corpus programs may be shared between goroutines.
 		if l := LiftTCTree(p.Clone()); !l.Tree.Empty() {
-			return l.Tree
+			return l
 		}
 	}
-	return r.generateTCTree(0)
+	return &TCLift{Tree: r.generateTCTree(0)}
+}
+
+// pickDonorNode picks a random node of list (not empty) of donor l, preferring
+// nodes the kernel accepted.
+func (m *tcMut) pickDonorNode(l *TCLift, list []*TCNode) *TCNode {
+	return tcPickAccepted(m.r, list, func(n *TCNode) bool { return l.Rejected[n] }, tcAcceptedPercent)
 }
 
 // ---------------------------------------------------------------------------
@@ -409,7 +475,7 @@ func (m *tcMut) retarget(f *TCFilter) {
 	if len(classes) == 0 || m.r.oneOf(4) {
 		return
 	}
-	f.Target = classes[m.r.Intn(len(classes))]
+	f.Target = m.pickNode(classes)
 }
 
 // tcRunOps runs random sub-operations from ops until one of them succeeds
@@ -445,7 +511,8 @@ func (m *tcMut) newAction(g *tcGen) *TCAction {
 
 func (m *tcMut) splice() bool {
 	r := m.r
-	donor := m.donor()
+	dl := m.donor()
+	donor := dl.Tree
 	var classes, qdiscs []*TCNode
 	for _, n := range donor.Nodes() {
 		switch {
@@ -459,15 +526,16 @@ func (m *tcMut) splice() bool {
 	for i := 0; i < 4; i++ {
 		switch v := r.Intn(10); {
 		case v < 4 && len(classes) != 0:
-			if m.graftClass(classes[r.Intn(len(classes))]) {
+			if m.graftClass(m.pickDonorNode(dl, classes)) {
 				return true
 			}
 		case v < 8 && len(qdiscs) != 0:
-			if m.graftQdisc(qdiscs[r.Intn(len(qdiscs))], true) {
+			if m.graftQdisc(m.pickDonorNode(dl, qdiscs), true) {
 				return true
 			}
 		case v >= 8 && len(filters) != 0:
-			if m.graftFilter(filters[r.Intn(len(filters))]) {
+			f := tcPickAccepted(r, filters, dl.rejectedFilter, tcAcceptedPercent)
+			if m.graftFilter(f) {
 				return true
 			}
 		}
@@ -606,7 +674,7 @@ func (m *tcMut) graftFilter(f *TCFilter) bool {
 	if len(nodes) == 0 {
 		return false
 	}
-	n := nodes[r.Intn(len(nodes))]
+	n := m.pickNode(nodes)
 	f1 := f.Clone()
 	f1.Owner = n
 	if len(n.Filters) != 0 && r.oneOf(3) {
@@ -625,14 +693,20 @@ func (m *tcMut) graftFilter(f *TCFilter) bool {
 // or wraps the current root under a new classful root.
 func (m *tcMut) graft() bool {
 	r := m.r
-	donor := m.donor()
+	dl := m.donor()
+	donor := dl.Tree
+	// Avoid rejected donor material (most of the time): a rejected root means
+	// the whole donor tree did not exist.
+	avoid := func(n *TCNode) bool {
+		return dl.Rejected[n] && r.Intn(100) < tcAcceptedPercent
+	}
 	if r.bin() && len(m.leafSlots()) != 0 {
 		q := donor.Root
-		if q == nil || tcPlacementOf(q.Kind) != tcAnywhere {
+		if q == nil || tcPlacementOf(q.Kind) != tcAnywhere || avoid(q) {
 			// E.g. mq root: take the first inner qdisc.
 			q = nil
 			for _, n := range donor.Nodes() {
-				if n.Role == TCQdisc && tcPlacementOf(n.Kind) == tcAnywhere {
+				if n.Role == TCQdisc && tcPlacementOf(n.Kind) == tcAnywhere && !dl.Rejected[n] {
 					q = n
 					break
 				}
@@ -643,7 +717,7 @@ func (m *tcMut) graft() bool {
 		}
 	}
 	var newRoot *TCNode
-	if donor.Root != nil && len(tcLeafSlots(donor.Root, 0, nil)) != 0 && r.bin() {
+	if donor.Root != nil && len(tcLeafSlots(donor.Root, 0, nil)) != 0 && r.bin() && !avoid(donor.Root) {
 		newRoot = donor.Root.CloneSubtree()
 	} else {
 		newRoot = m.genWrapper()
@@ -1123,7 +1197,7 @@ func (m *tcMut) filterOps() bool {
 	if len(nodes) != 0 && m.room() > 0 && m.filterRoom() > 0 {
 		// Add a new filter.
 		ops = append(ops, func() bool {
-			n := nodes[r.Intn(len(nodes))]
+			n := m.pickNode(nodes)
 			f := r.newTCGen(t, 0).filter(n, len(n.Filters))
 			n.Filters = append(n.Filters, f)
 			return m.finish()
@@ -1133,7 +1207,7 @@ func (m *tcMut) filterOps() bool {
 		// Move a filter to another node.
 		ops = append(ops, func() bool {
 			f := filters[r.Intn(len(filters))]
-			n := nodes[r.Intn(len(nodes))]
+			n := m.pickNode(nodes)
 			if n == f.Owner {
 				return false
 			}
@@ -1162,7 +1236,7 @@ func (m *tcMut) filterOps() bool {
 				return false
 			}
 			var a *TCAction
-			if src := filters[r.Intn(len(filters))]; len(src.Actions) != 0 && r.oneOf(3) {
+			if src := m.pickFilter(filters); len(src.Actions) != 0 && r.oneOf(3) {
 				a0 := src.Actions[r.Intn(len(src.Actions))]
 				a = &TCAction{Kind: a0.Kind, Arg: CloneArg(a0.Arg)}
 			} else {
@@ -1253,7 +1327,7 @@ func (m *tcMut) duplicate() bool {
 	if len(classes) != 0 {
 		// Clone a class subtree as a new sibling.
 		ops = append(ops, func() bool {
-			c := classes[r.Intn(len(classes))]
+			c := m.pickNode(classes)
 			sub := tcCloneKeepTargets(c)
 			if !m.fitSubtree(sub, nil) {
 				return false
@@ -1329,7 +1403,7 @@ func (m *tcMut) ingressOps() bool {
 			t.Relink()
 			nodes := m.filterNodes(q)
 			for i := r.Intn(3); i >= 0 && len(nodes) != 0 && m.room() > 0 && m.filterRoom() > 0; i-- {
-				n := nodes[r.Intn(len(nodes))]
+				n := m.pickNode(nodes)
 				n.Filters = append(n.Filters, g.filter(n, len(n.Filters)))
 			}
 			return m.finish()
@@ -1377,7 +1451,7 @@ func (m *tcMut) ingressOps() bool {
 				return false
 			}
 			f := filters[r.Intn(len(filters))]
-			n := nodes[r.Intn(len(nodes))]
+			n := m.pickNode(nodes)
 			tcRemoveFilter(f)
 			f.Owner = n
 			n.Filters = tcInsertFilter(n.Filters, r.Intn(len(n.Filters)+1), f)

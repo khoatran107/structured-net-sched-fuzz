@@ -170,8 +170,8 @@ func gen(args []string) {
 	check(os.WriteFile(filepath.Join(*out, "meta.json"), js, 0644))
 }
 
-// extractMessages simulates the executor's copyin of every sendmsg call and
-// returns the netlink message bytes (the single iovec) of each sendmsg.
+// extractMessages simulates the executor's copyin of every sendmsg/syz_tc_nl call and
+// returns the netlink message bytes (the single iovec) of each of them.
 func extractMessages(target *prog.Target, p *prog.Prog) [][]byte {
 	data, err := p.SerializeForExec()
 	check(err)
@@ -183,7 +183,8 @@ func extractMessages(target *prog.Target, p *prog.Prog) [][]byte {
 		for _, ci := range c.Copyin {
 			copyin(mem, ci.Addr, ci.Arg)
 		}
-		if !strings.HasPrefix(c.Meta.Name, "sendmsg") {
+		// Tree messages are sent with syz_tc_nl (same arguments as sendmsg).
+		if !strings.HasPrefix(c.Meta.Name, "sendmsg") && c.Meta.Name != "syz_tc_nl" {
 			continue
 		}
 		msghdr := c.Args[1].(prog.ExecArgConst).Value
