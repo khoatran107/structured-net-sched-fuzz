@@ -248,10 +248,19 @@ func TestTCLiftTolerance(t *testing.T) {
 		if len(l.TreeCalls)+len(l.Timeline) != len(p.Calls) {
 			t.Fatalf("bad lift partition")
 		}
+		// Rebuild moves timeline calls interleaved with tree calls after the tree,
+		// where they may become tree calls (e.g. a filter that preceded its class).
+		// The tree must be stable only if there are no such calls.
+		interleaved := false
+		if n := len(l.TreeCalls); n != 0 {
+			for _, idx := range l.Timeline {
+				interleaved = interleaved || idx > l.TreeCalls[0] && idx < l.TreeCalls[n-1]
+			}
+		}
 		RebuildTCProg(rand.NewSource(r.Int63()), p, l, l.Tree)
 		checkTCProg(t, target, p)
 		l2 := LiftTCTree(p)
-		if got, want := l2.Tree.String(), l.Tree.String(); got != want {
+		if got, want := l2.Tree.String(), l.Tree.String(); !interleaved && got != want {
 			t.Fatalf("rebuild changed the tree: %v", tcTreeDiff(want, got))
 		}
 	}
