@@ -1,54 +1,10 @@
 # Copyright 2015 syzkaller project authors. All rights reserved.
 # Use of this source code is governed by Apache 2 LICENSE that can be found in the LICENSE file.
 #
-# TC 2D fuzzing: Split-Representation Model (Frontend).
-# Defines the "God Mode" pseudo-syscall and data structures for topology + timeline.
-# Topology = graph of qdisc/class nodes; Timeline = sequence of traffic/update actions.
-# No kernel headers required — these are custom Syz-lang types for the executor.
+# Typed call variants used by the TC 2D (tree + timeline) fuzzer (prog/tc_tree.go,
+# prog/tc_timeline.go). The TC tree itself is lowered into sendmsg$nl_route_sched calls.
 
-# -----------------------------------------------------------------------------
-# 1. Topology Node Header (fixed-size; index in array = virtual ID)
-# -----------------------------------------------------------------------------
-
-# kind = [0, number of thing from mutator_tc.go]
-tc_node_header {
-	parent_id	int8
-	role		int8[0:1]
-	kind		int8[0:36]
-	data_offset	int32
-	data_len	int32
-}
-
-# -----------------------------------------------------------------------------
-# 2. Timeline Operations (state machine actions)
-# -----------------------------------------------------------------------------
-tc_op_traffic {
-	target_id	int8
-	packet_num	int8[1:4]
-	packet_len	int16[1:1500]
-}
-
-tc_op_update {
-	target_id	int8
-	new_offset	int32
-	new_len		int32
-}
-
-# Variable-length union: one of act_traffic or act_update per timeline step.
-tc_action_union [
-	act_traffic	tc_op_traffic
-	act_update	tc_op_update
-] [varlen]
-
-# -----------------------------------------------------------------------------
-# 3. Master Entry Point (pseudo-syscall)
-# -----------------------------------------------------------------------------
-type tc_topology array[tc_node_header]
-syz_tc_run_scenario(topology ptr[in, tc_topology], topo_cnt len[topology], data_blob ptr[in, array[int8, 0:65536]], blob_len len[data_blob], timeline ptr[in, array[tc_action_union]], time_cnt len[timeline], timeline_blob ptr[in, array[int8, 0:65536]], timeline_len len[timeline_blob])
-
-# -----------------------------------------------------------------------------
-# 4. Timeline traffic variants (prog/tc_timeline.go)
-# -----------------------------------------------------------------------------
+# Timeline traffic variants (prog/tc_timeline.go).
 # Typed packets for the TC timeline: traffic is sent through lo (ifindex 1) so that it
 # traverses the egress qdisc tree and the ingress/clsact qdisc of the lifted TC tree.
 

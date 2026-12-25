@@ -9,7 +9,6 @@ import (
 	"math"
 	"math/rand"
 	"sort"
-	"strings"
 
 	"github.com/google/syzkaller/pkg/image"
 )
@@ -143,18 +142,16 @@ type mutator struct {
 	opts     MutateOpts
 }
 
-// tcTreeCallPrefixes are the call name prefixes that make up a TC tree.
-// TODO: drop syz_tc_run_scenario once the Go-side TC interpreter has fully replaced it.
-var tcTreeCallPrefixes = []string{"sendmsg$nl_route_sched", "syz_tc_run_scenario"}
-
 // hasTCTree is a cheap check whether the program contains TC tree calls
-// that the TC tree mutator (mutateTC) may operate on.
+// (sendmsg$nl_route_sched) that the TC tree mutator (mutateTC) may operate on.
 func (p *Prog) hasTCTree() bool {
+	d := p.Target.tcDesc()
+	if d == nil {
+		return false
+	}
 	for _, c := range p.Calls {
-		for _, prefix := range tcTreeCallPrefixes {
-			if strings.HasPrefix(c.Meta.Name, prefix) {
-				return true
-			}
+		if c.Meta == d.sendmsg {
+			return true
 		}
 	}
 	return false
