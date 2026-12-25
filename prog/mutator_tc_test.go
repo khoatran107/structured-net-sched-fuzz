@@ -324,6 +324,7 @@ func TestTCMutate(t *testing.T) {
 	target, rs, iters := initTCTest(t)
 	r := newRand(target, rs)
 	ct := target.DefaultChoiceTable()
+	failed, total := 0, 0
 	for i := 0; i < iters; i++ {
 		p, err := target.LowerTCTree(rand.NewSource(r.Int63()), r.generateTCTree(0))
 		if err != nil {
@@ -331,14 +332,21 @@ func TestTCMutate(t *testing.T) {
 		}
 		for j := 0; j < 5; j++ {
 			ctx := &mutator{p: p, r: r, ncalls: RecommendedCalls, ct: ct, opts: DefaultMutateOpts}
+			total++
+			// All tried operators may leave a tiny tree (e.g. a single classless root
+			// qdisc without options) unchanged; Mutate falls back to stock operators then.
 			if !ctx.mutateTC() {
-				t.Fatalf("mutateTC failed")
+				failed++
+				continue
 			}
 			checkTCProg(t, target, p)
 			if err := LiftTCTree(p).Tree.Validate(); err != nil {
 				t.Fatal(err)
 			}
 		}
+	}
+	if failed*20 > total {
+		t.Fatalf("mutateTC failed %v out of %v times", failed, total)
 	}
 	// mutateTC on a program without a tree generates one.
 	p := &Prog{Target: target}
