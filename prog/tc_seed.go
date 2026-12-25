@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"math/rand"
 	"sort"
+	"strings"
 )
 
 // rtnetlink message types and flags used by the assembler.
@@ -37,6 +38,8 @@ type TCMsg struct {
 	// Attrs is the array of top-level attributes (the "attrs" field of the message).
 	Attrs *GroupArg
 	Stats TCDecodeStats
+	// synth are args that were missing in the message and were filled with defaults.
+	synth map[Arg]bool
 }
 
 // DecodeTCMsg decodes a raw rtnetlink TC message (nlmsghdr + tcmsg/tcamsg + attributes).
@@ -79,10 +82,12 @@ func (target *Target) DecodeTCMsg(data []byte) (*TCMsg, error) {
 		m.Parent = binary.LittleEndian.Uint32(data[28:])
 		m.Info = binary.LittleEndian.Uint32(data[32:])
 	}
-	arg, n, stats, err := target.DecodeTCArg(tcStructFieldType(st, "attrs"), data[hdr:])
+	res, synth, err := target.decodeTCArg(tcStructFieldType(st, "attrs"), data[hdr:])
 	if err != nil {
 		return nil, err
 	}
+	arg, n, stats := res.arg, res.n, res.stats
+	m.synth = synth
 	if n != len(data)-hdr {
 		stats.Penalty++
 	}
@@ -323,6 +328,7 @@ func (a *TCAssembler) addClass(m *TCMsg) error {
 			return fmt.Errorf("change of an implicit class")
 		}
 		kindArg, extra := a.kindAttr(m, d.classAttrs, d.classKindAttr)
+		tcFixEmptyClassOptions(m, old.Kind, kindArg)
 		if kindArg != nil {
 			old.Options = kindArg
 		}
@@ -354,6 +360,7 @@ func (a *TCAssembler) addClass(m *TCMsg) error {
 	}
 	kindArg, extra := a.kindAttr(m, d.classAttrs, d.classKindAttr)
 	n := &TCNode{Role: TCClass, Kind: q.Kind, Extra: extra, Parent: parentNode}
+	tcFixEmptyClassOptions(m, q.Kind, kindArg)
 	if kindArg != nil {
 		if kindArg.Index != d.classKindIdx[q.Kind] {
 			return fmt.Errorf("class options of a different kind")
@@ -506,10 +513,75 @@ func (a *TCAssembler) Trees(withActions bool) []*TCTree {
 	}
 	for i, t := range res {
 		t = t.Clone()
+		tcStripBlockExtras(a.d, t)
+		if t.Dev == TCDevIfindex && tcHasQdisc(t, "qfq") {
+			// qfq classes without lmax use the device MTU, which is too big on lo.
+			t.Dev = TCDevVeth
+		}
 		t.Fix()
 		res[i] = t
 	}
 	return res
+}
+
+// tcFixEmptyClassOptions handles class messages with empty options (e.g. a drr class
+// without quantum, the kernel uses defaults then). The description of drr class options
+// is a single attribute, so they can't be empty: use the kernel's default explicitly
+// (the synthesized zero would be rejected).
+func tcFixEmptyClassOptions(m *TCMsg, kind string, kindArg *UnionArg) {
+	if kindArg == nil || !m.synth[tcArgField(kindArg, "TCA_OPTIONS")] &&
+		tcConstVal(tcArgField(kindArg, "TCA_OPTIONS", "nla_len")) != 4 {
+		return
+	}
+	tcSetClassOptionDefault(kindArg, map[string]map[string]uint64{
+		"drr": {"TCA_DRR_QUANTUM": 1514},
+	}[kind])
+}
+
+// tcSetClassOptionDefault sets the TCA_OPTIONS payload union of kind options opts to
+// the option with the given name and value (vals has at most one entry).
+func tcSetClassOptionDefault(opts *UnionArg, vals map[string]uint64) {
+	nla, ok := tcArgField(opts, "TCA_OPTIONS").(*GroupArg)
+	if !ok {
+		return
+	}
+	st := nla.Type().(*StructType)
+	for i, f := range st.Fields {
+		u, ok := f.Type.(*UnionType)
+		if f.Name != "payload" || !ok {
+			continue
+		}
+		for j, opt := range u.Fields {
+			v, ok := vals[opt.Name]
+			if !ok {
+				continue
+			}
+			dec := &tcDecoder{}
+			attr := dec.defaultArg(opt.Type, opt.Dir(DirIn))
+			tcSetConst(tcArgField(attr, "payload"), v)
+			nla.Inner[i] = MakeUnionArg(u, DirIn, attr, j)
+		}
+	}
+}
+
+// tcStripBlockExtras removes TCA_INGRESS_BLOCK/TCA_EGRESS_BLOCK from qdiscs with filters:
+// the filters of shared blocks can't be changed via the device (EOPNOTSUPP), and the
+// tree model has no block filters.
+func tcStripBlockExtras(d *tcDesc, t *TCTree) {
+	for _, n := range t.Nodes() {
+		if n.Role != TCQdisc || len(t.Filters()) == 0 {
+			continue
+		}
+		extra := n.Extra[:0]
+		for _, e := range n.Extra {
+			if ua, ok := e.(*UnionArg); ok && ua.Type() == d.qdiscAttrs &&
+				strings.HasSuffix(d.qdiscAttrs.Fields[ua.Index].Name, "_BLOCK") {
+				continue
+			}
+			extra = append(extra, e)
+		}
+		n.Extra = extra
+	}
 }
 
 // AddTCActionsFilter adds a matchall filter with the actions (at most TCMaxActions)
@@ -559,6 +631,18 @@ func CombineTCTrees(r *rand.Rand, base, donor *TCTree) *TCTree {
 	if t.Root != nil && t.Root.AcceptsFilters() {
 		classes := t.Root.Classes()
 		for _, f := range donor.Filters() {
+			if tcHasAction(f, "ct") {
+				// act_ct can be attached only to ingress/clsact qdiscs.
+				continue
+			}
+			if owner := f.Owner; owner != nil {
+				for i, f1 := range owner.Filters {
+					if f1 == f {
+						owner.Filters = append(owner.Filters[:i:i], owner.Filters[i+1:]...)
+						break
+					}
+				}
+			}
 			f.Owner, f.Target = t.Root, nil
 			if len(classes) != 0 {
 				f.Target = classes[r.Intn(len(classes))]
@@ -568,21 +652,33 @@ func CombineTCTrees(r *rand.Rand, base, donor *TCTree) *TCTree {
 		}
 	}
 	if t.Ingress == nil && donor.Ingress != nil {
+		// Filters that were not moved to the root stay on the ingress hook.
 		t.Ingress = donor.Ingress
-		if !changed {
-			// The filters were not moved to the root: keep them on the ingress hook.
-			changed = true
-		} else {
-			for _, n := range append([]*TCNode{t.Ingress}, t.Ingress.Children...) {
-				n.Filters = nil
-			}
-		}
+		changed = true
 	}
 	if !changed {
 		return nil
 	}
 	t.Fix()
 	return t
+}
+
+func tcHasQdisc(t *TCTree, kind string) bool {
+	for _, n := range t.Nodes() {
+		if n.Role == TCQdisc && n.Kind == kind {
+			return true
+		}
+	}
+	return false
+}
+
+func tcHasAction(f *TCFilter, kind string) bool {
+	for _, a := range f.Actions {
+		if a.Kind == kind {
+			return true
+		}
+	}
+	return false
 }
 
 // TCKinds returns the kinds supported by the tree model per role

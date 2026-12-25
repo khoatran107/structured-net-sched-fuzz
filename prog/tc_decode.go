@@ -50,17 +50,24 @@ type tcDecodeResult struct {
 type tcDecoder struct {
 	target *Target
 	depth  int
+	// synth are args filled with defaults because they were missing in the data.
+	synth map[Arg]bool
 }
 
 // DecodeTCArg decodes data as an arg of type typ (direction in).
 // It returns the arg, the number of consumed bytes and the decoding stats.
 func (target *Target) DecodeTCArg(typ Type, data []byte) (Arg, int, TCDecodeStats, error) {
-	dec := &tcDecoder{target: target}
-	res, err := dec.decode(typ, DirIn, data, "")
+	res, _, err := target.decodeTCArg(typ, data)
 	if err != nil {
 		return nil, 0, TCDecodeStats{}, err
 	}
 	return res.arg, res.n, res.stats, nil
+}
+
+func (target *Target) decodeTCArg(typ Type, data []byte) (*tcDecodeResult, map[Arg]bool, error) {
+	dec := &tcDecoder{target: target, synth: make(map[Arg]bool)}
+	res, err := dec.decode(typ, DirIn, data, "")
+	return res, dec.synth, err
 }
 
 const tcDecodeMaxDepth = 64
@@ -461,6 +468,9 @@ func (dec *tcDecoder) decodeStruct(t *StructType, dir Dir, data []byte) (*tcDeco
 			// was already recognized (e.g. TCA_KIND matched).
 			if nlattrList && res.matched {
 				inner[i] = dec.defaultArg(f.Type, fdir)
+				if dec.synth != nil {
+					dec.synth[inner[i]] = true
+				}
 				res.stats.Synthesized++
 				res.stats.Penalty++
 				continue

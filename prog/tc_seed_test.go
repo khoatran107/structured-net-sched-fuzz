@@ -43,6 +43,8 @@ func TestTCSeedAssembleRoundTrip(t *testing.T) {
 		if len(trees) != 1 {
 			t.Fatalf("assembled %v trees from:\n%v", len(trees), tree)
 		}
+		// Trees with qfq are moved to tc_veth0 (see TCAssembler.Trees).
+		trees[0].Dev = tree.Dev
 		p1, err := target.LowerTCTree(rs, trees[0])
 		if err != nil {
 			t.Fatal(err)
