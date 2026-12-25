@@ -599,8 +599,11 @@ func symbolize(target *targets.Target, interner *symbolizer.Interner, kernelDirs
 }
 
 // nextCallTarget finds the next call instruction in data[] starting at *pos and returns that
-// instruction's target and pc.
-func nextCallTarget(arch *Arch, textAddr uint64, data []byte, pos *int) (uint64, uint64) {
+// instruction's target and pc. The last return value is false if there are no more calls.
+// Note: the call target may legitimately be 0, e.g. a direct call to an undefined weak symbol
+// (GCC 16 turns `link = symbol_get(weak_sym); if (link) link();` into such a call),
+// so 0 must not be used as the end-of-data marker.
+func nextCallTarget(arch *Arch, textAddr uint64, data []byte, pos *int) (uint64, uint64, bool) {
 	for *pos < len(data) {
 		i := *pos
 		if i+arch.callLen > len(data) {
@@ -614,9 +617,9 @@ func nextCallTarget(arch *Arch, textAddr uint64, data []byte, pos *int) (uint64,
 		pc := textAddr + uint64(i)
 		callTarget := arch.callTarget(arch, insn, pc)
 		*pos = i + arch.scanSize
-		return callTarget, pc
+		return callTarget, pc, true
 	}
-	return 0, 0
+	return 0, 0, false
 }
 
 // readCoverPoints finds all coverage points (calls of __sanitizer_cov_trace_*) in the object file.
@@ -631,8 +634,8 @@ func readCoverPoints(target *targets.Target, info *symbolInfo, data []byte) ([2]
 	i := 0
 	arch := arches[target.Arch]
 	for {
-		callTarget, pc := nextCallTarget(arch, info.textAddr, data, &i)
-		if callTarget == 0 {
+		callTarget, pc, ok := nextCallTarget(arch, info.textAddr, data, &i)
+		if !ok {
 			break
 		}
 		if info.tracePC[callTarget] {

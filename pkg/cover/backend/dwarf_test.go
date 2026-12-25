@@ -5,6 +5,9 @@ package backend
 
 import (
 	"testing"
+
+	"github.com/google/go-cmp/cmp"
+	"github.com/google/syzkaller/sys/targets"
 )
 
 // kcov is known to be broken in GCC versions < 14.
@@ -111,8 +114,8 @@ type NextCallTargetTest struct {
 
 func runNextCallTarget(t *testing.T, arg NextCallTargetTest) {
 	i := 0
-	target, pc := nextCallTarget(arg.Arch, arg.Text, arg.Data, &i)
-	if target != arg.ExpTarget || pc != arg.ExpPC {
+	target, pc, ok := nextCallTarget(arg.Arch, arg.Text, arg.Data, &i)
+	if !ok || target != arg.ExpTarget || pc != arg.ExpPC {
 		t.Fatalf("nextCallTarget(`%v`, %x, %v) unexpectedly returned (%x, %x) instead of (%x, %x)",
 			arg.Arch, arg.Text, arg.Data, target, pc, arg.ExpTarget, arg.ExpPC)
 	}
@@ -168,9 +171,42 @@ func TestNextCallTargetAMD64(t *testing.T) {
 			ExpTarget: 0xffffffff81934050,
 			ExpPC:     0xffffffff811744c6,
 		},
+		// A call to an undefined weak symbol (GCC 16, symbol_get() in ips_ping_for_i915_load()):
+		// ffffffff836399fb:	e8 00 66 9c 7c       	call   0
+		{
+			Data:      []byte{0xe8, 0x00, 0x66, 0x9c, 0x7c},
+			Text:      0xffffffff836399fb,
+			ExpTarget: 0,
+			ExpPC:     0xffffffff836399fb,
+		},
 	}
 	for _, test := range tests {
 		test.Arch = arches["amd64"]
 		runNextCallTarget(t, test)
+	}
+}
+
+func TestReadCoverPointsCallToZero(t *testing.T) {
+	// A direct call to address 0 (an undefined weak symbol) must not stop the scan.
+	// ffffffff836399fb:	e8 00 66 9c 7c       	call   0
+	// ffffffff83639a00:	e8 6b 44 41 fe       	call   ffffffff81a4de70 <__sanitizer_cov_trace_pc>
+	// ffffffff83639a05:	e8 d6 3e 41 fe       	call   ffffffff81a4d8e0 <__sanitizer_cov_trace_cmp4>
+	data := []byte{
+		0xe8, 0x00, 0x66, 0x9c, 0x7c,
+		0xe8, 0x6b, 0x44, 0x41, 0xfe,
+		0xe8, 0xd6, 0x3e, 0x41, 0xfe,
+	}
+	info := &symbolInfo{
+		textAddr: 0xffffffff836399fb,
+		tracePC:  map[uint64]bool{0xffffffff81a4de70: true},
+		traceCmp: map[uint64]bool{0xffffffff81a4d8e0: true},
+	}
+	pcs, err := readCoverPoints(targets.Get(targets.Linux, targets.AMD64), info, data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := [2][]uint64{{0xffffffff83639a00}, {0xffffffff83639a05}}
+	if diff := cmp.Diff(want, pcs); diff != "" {
+		t.Fatal(diff)
 	}
 }
