@@ -3112,21 +3112,22 @@ static long syz_tc_nl(volatile long a0, volatile long a1, volatile long a2)
 				break;
 			continue;
 		}
+		// Error acks contain the request, so they may be truncated (we need only the error).
 		size_t len = (size_t)n < sizeof(buf) ? (size_t)n : sizeof(buf);
-		for (size_t off = 0; off + sizeof(struct nlmsghdr) <= len;) {
+		for (size_t off = 0; off + NLMSG_HDRLEN <= len;) {
 			struct nlmsghdr* hdr = (struct nlmsghdr*)(buf + off);
-			if (hdr->nlmsg_len < sizeof(struct nlmsghdr) || hdr->nlmsg_len > len - off)
+			if (hdr->nlmsg_len < NLMSG_HDRLEN)
 				break;
+			if (hdr->nlmsg_seq == seq &&
+			    (hdr->nlmsg_type == NLMSG_ERROR || hdr->nlmsg_type == NLMSG_DONE) &&
+			    hdr->nlmsg_len >= NLMSG_LENGTH(sizeof(int)) && off + NLMSG_LENGTH(sizeof(int)) <= len) {
+				int err = *(int*)NLMSG_DATA(hdr);
+				if (err >= 0)
+					return 0;
+				errno = -err;
+				return -1;
+			}
 			off += NLMSG_ALIGN(hdr->nlmsg_len);
-			if (hdr->nlmsg_seq != seq ||
-			    (hdr->nlmsg_type != NLMSG_ERROR && hdr->nlmsg_type != NLMSG_DONE) ||
-			    hdr->nlmsg_len < NLMSG_LENGTH(sizeof(int)))
-				continue;
-			int err = *(int*)NLMSG_DATA(hdr);
-			if (err >= 0)
-				return 0;
-			errno = -err;
-			return -1;
 		}
 	}
 	debug("syz_tc_nl: no ack for seq 0x%x\n", seq);
