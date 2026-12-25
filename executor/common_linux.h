@@ -113,14 +113,10 @@ static bool write_file(const char* file, const char* what, ...)
     __NR_syz_tc_run_scenario
 #include <arpa/inet.h>
 #include <errno.h>
-#include <fcntl.h>
 #include <net/if.h>
 #include <netinet/in.h>
-#include <sched.h>
 #include <stdbool.h>
-#include <stdio.h>
 #include <string.h>
-#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 
@@ -324,7 +320,7 @@ static int netlink_send_ext(struct nlmsg* nlmsg, int sock,
 	return -errno;
 }
 
-#if SYZ_EXECUTOR || SYZ_NET_DEVICES || SYZ_NET_INJECTION || SYZ_DEVLINK_PCI || SYZ_WIFI || SYZ_802154 || __NR_syz_tc_run_scenario
+#if SYZ_EXECUTOR || SYZ_NET_DEVICES || SYZ_NET_INJECTION || SYZ_DEVLINK_PCI || SYZ_WIFI || SYZ_802154
 static int netlink_send(struct nlmsg* nlmsg, int sock)
 {
 	return netlink_send_ext(nlmsg, sock, 0, NULL, true);
@@ -334,7 +330,7 @@ static int netlink_send(struct nlmsg* nlmsg, int sock)
 #if SYZ_EXECUTOR || __NR_syz_tc_run_scenario
 #include <linux/pkt_sched.h>
 
-/* Match syz-lang layout: parent_id int8, role int8, kind int8, data_offset int32, data_len int32 */
+// Match syz-lang layout: parent_id int8, role int8, kind int8, data_offset int32, data_len int32
 struct syz_tc_node_header {
 	int8_t parent_id;
 	int8_t role;
@@ -344,14 +340,14 @@ struct syz_tc_node_header {
 	int32_t data_len;
 } __attribute__((packed));
 
-/* tc_op_traffic: target_id int8, packet_num int8, packet_len int16 */
+// tc_op_traffic: target_id int8, packet_num int8, packet_len int16
 struct syz_tc_op_traffic {
 	int8_t target_id;
 	int8_t packet_num;
 	int16_t packet_len;
 } __attribute__((packed));
 
-/* tc_op_update: target_id int8, new_offset int32, new_len int32 */
+// tc_op_update: target_id int8, new_offset int32, new_len int32
 struct syz_tc_op_update {
 	int8_t target_id;
 	int8_t _pad[3];
@@ -359,14 +355,14 @@ struct syz_tc_op_update {
 	int32_t new_len;
 } __attribute__((packed));
 
-#define SYZ_TC_MAX_NODES 64
-#define SYZ_TC_BLOB_MAX 2048
-#define SYZ_TC_ROLE_QDISC 0
-#define SYZ_TC_ROLE_CLASS 1
-#define SYZ_TC_ACT_TRAFFIC 0
-#define SYZ_TC_ACT_UPDATE 1
+#define TC_SCN_MAX_NODES 64
+#define TC_SCN_BLOB_MAX 2048
+#define TC_SCN_ROLE_QDISC 0
+#define TC_SCN_ROLE_CLASS 1
+#define TC_SCN_ACT_TRAFFIC 0
+#define TC_SCN_ACT_UPDATE 1
 
-/* Must match tcQdiscKindDefs in prog/mutator_tc.go. */
+// Must match tcQdiscKindDefs in prog/mutator_tc.go.
 static const char* syz_tc_qdisc_kind_strs[] = {
     "cake",
     "cbq",
@@ -406,7 +402,7 @@ static const char* syz_tc_qdisc_kind_strs[] = {
     "ingress",
     "mq",
 };
-/* Kind is always index into tcQdiscKindDefs; both qdisc and class use the same table. */
+// Kind is always index into tcQdiscKindDefs; both qdisc and class use the same table.
 static const char* syz_tc_kind_str(int8_t kind)
 {
 	unsigned int k = (unsigned int)kind;
@@ -415,57 +411,10 @@ static const char* syz_tc_kind_str(int8_t kind)
 	return "pfifo_fast";
 }
 
-int new_map(char* path, int in, int out)
-{
-	char buff[0x40] = {0};
-	snprintf(buff, sizeof(buff), "%d %d 1", in, out);
-	if (!write_file(path, buff, strlen(buff))) {
-		perror("[x] new_map() - write()");
-		return -1;
-	}
-	return 0;
-}
-
-void ulimit_max(void)
-{
-	struct rlimit limit;
-	if (getrlimit(RLIMIT_NOFILE, &limit) < 0) {
-		perror("[x] getrlimit()");
-		return;
-	}
-	limit.rlim_cur = limit.rlim_max;
-	if (setrlimit(RLIMIT_NOFILE, &limit) < 0) {
-		perror("[x] setrlimit()");
-		return;
-	}
-}
-
-int setup_sandbox(void)
-{
-	int uid = getuid();
-	int gid = getgid();
-	if (unshare(CLONE_NEWNS | CLONE_NEWUSER | CLONE_NEWNET) < 0) {
-		perror("unshare(CLONE_NEWNS|CLONE_NEWUSER|CLONE_NEWNET)");
-		return -1;
-	}
-	// Sandbox
-	char UID_MAP[] = "/proc/self/uid_map";
-	char GID_MAP[] = "/proc/self/gid_map";
-	char SETGROUPS[] = "/proc/self/setgroups";
-	write_file(SETGROUPS, "deny", strlen("deny"));
-	new_map(UID_MAP, 0, uid);
-	new_map(GID_MAP, 0, gid);
-	ulimit_max();
-	return 0;
-}
-
 static long syz_tc_run_scenario(volatile long a0, volatile long a1, volatile long a2, volatile long a3,
 				volatile long a4, volatile long a5, volatile long a6, volatile long a7)
 {
-	// if (setup_sandbox() < 0)
-	// 	return -1;
-
-	/* syz_tc_run_scenario(topology, topo_cnt, data_blob, blob_len, timeline, time_cnt, timeline_blob, timeline_len) */
+	// syz_tc_run_scenario(topology, topo_cnt, data_blob, blob_len, timeline, time_cnt, timeline_blob, timeline_len)
 	const struct syz_tc_node_header* topology = (const struct syz_tc_node_header*)(uintptr_t)a0;
 	uintptr_t topo_cnt = (uintptr_t)a1;
 	const char* data_blob = (const char*)(uintptr_t)a2;
@@ -475,61 +424,60 @@ static long syz_tc_run_scenario(volatile long a0, volatile long a1, volatile lon
 	const char* timeline_blob = (const char*)(uintptr_t)a6;
 	uintptr_t timeline_len = (uintptr_t)a7;
 
-	if (!topology || !data_blob || topo_cnt == 0 || topo_cnt > SYZ_TC_MAX_NODES)
+	if (!topology || !data_blob || topo_cnt == 0 || topo_cnt > TC_SCN_MAX_NODES)
 		return -1;
 
 	int sock = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
 	if (sock < 0)
 		return -1;
 
-	/* Build handle_map: each qdisc gets its own major; classes under same qdisc share major, minor 1,2,3... */
-	uint32_t handle_map[SYZ_TC_MAX_NODES];
-	uint32_t qdisc_major[SYZ_TC_MAX_NODES];
-	uint32_t next_minor[SYZ_TC_MAX_NODES];
+	// Build handle_map: each qdisc gets its own major; classes under same qdisc share major, minor 1,2,3...
+	uint32 handle_map[TC_SCN_MAX_NODES];
+	uint32 qdisc_major[TC_SCN_MAX_NODES];
+	uint32 next_minor[TC_SCN_MAX_NODES];
 	unsigned int i;
-	uint32_t next_major = 1;
+	uint32 next_major = 1;
 	memset(qdisc_major, 0, sizeof(qdisc_major));
 	memset(next_minor, 0, sizeof(next_minor));
 
 	for (i = 0; i < topo_cnt; i++) {
 		const struct syz_tc_node_header* n = &topology[i];
-		if (n->role == SYZ_TC_ROLE_QDISC) {
+		if (n->role == TC_SCN_ROLE_QDISC) {
 			qdisc_major[i] = next_major++;
 			handle_map[i] = TC_H_MAKE(qdisc_major[i], 0);
 			next_minor[i] = 1;
 		} else {
-			/* Class: find owning qdisc (walk parent_id to qdisc), use its major and next minor */
+			// Class: find owning qdisc (walk parent_id to qdisc), use its major and next minor
 			int owner = (int)i;
 			while (owner >= 0 && (unsigned int)owner < topo_cnt &&
-			       topology[owner].role != SYZ_TC_ROLE_QDISC) {
+			       topology[owner].role != TC_SCN_ROLE_QDISC)
 				owner = topology[owner].parent_id;
-			}
 			if (owner < 0)
 				owner = 0;
-			uint32_t maj = qdisc_major[owner];
-			uint32_t min = next_minor[owner]++;
+			uint32 maj = qdisc_major[owner];
+			uint32 min = next_minor[owner]++;
 			handle_map[i] = TC_H_MAKE(maj, min);
 		}
 	}
 
 	struct nlmsg nlmsg;
-	const unsigned int ifindex = 1; /* loopback; real setup could use veth from env */
+	const unsigned int ifindex = 1; // loopback; real setup could use veth from env
 
-	/* --- Phase 1: Build topology (qdisc/class) --- */
+	// --- Phase 1: Build topology (qdisc/class) ---
 	for (i = 0; i < topo_cnt; i++) {
 		const struct syz_tc_node_header* n = &topology[i];
-		uint32_t parent;
+		uint32 parent;
 		if (i == 0) {
-			parent = TC_H_ROOT; /* Root qdisc parent is always TC_H_ROOT */
+			parent = TC_H_ROOT; // Root qdisc parent is always TC_H_ROOT
 		} else if (n->parent_id < 0 || (unsigned int)n->parent_id >= i) {
 			parent = TC_H_ROOT;
 		} else {
 			parent = handle_map[(unsigned int)n->parent_id];
 		}
-		uint32_t handle = handle_map[i];
+		uint32 handle = handle_map[i];
 		int32_t doff = n->data_offset;
 		int32_t dlen = n->data_len;
-		if (dlen < 0 || doff < 0 || (uintptr_t)doff + (uintptr_t)dlen > blob_len || dlen > SYZ_TC_BLOB_MAX)
+		if (dlen < 0 || doff < 0 || (uintptr_t)doff + (uintptr_t)dlen > blob_len || dlen > TC_SCN_BLOB_MAX)
 			continue;
 		const char* opts = data_blob + doff;
 
@@ -540,7 +488,7 @@ static long syz_tc_run_scenario(volatile long a0, volatile long a1, volatile lon
 		tcm.tcm_handle = handle;
 		tcm.tcm_parent = parent;
 
-		int msg_type = (n->role == SYZ_TC_ROLE_CLASS) ? RTM_NEWTCLASS : RTM_NEWQDISC;
+		int msg_type = (n->role == TC_SCN_ROLE_CLASS) ? RTM_NEWTCLASS : RTM_NEWQDISC;
 		int flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL;
 		netlink_init(&nlmsg, msg_type, flags, &tcm, sizeof(tcm));
 		const char* kind_str = syz_tc_kind_str(n->kind);
@@ -551,18 +499,19 @@ static long syz_tc_run_scenario(volatile long a0, volatile long a1, volatile lon
 			nlmsg.pos += NLA_ALIGN(dlen);
 			netlink_done(&nlmsg);
 		}
-		/* Use dofail=false so netlink errors (e.g. EINVAL) don't SYZFAIL during fuzzing. */
-		if (netlink_send_ext(&nlmsg, sock, 0, NULL, false) < 0)
+		// Use dofail=false so netlink errors (e.g. EINVAL) don't SYZFAIL during fuzzing.
+		if (netlink_send_ext(&nlmsg, sock, 0, NULL, false) < 0) {
 			debug("syz_tc_run_scenario: netlink send node %u failed: %s\n", (unsigned int)i, strerror(errno));
+		}
 	}
 
-	/* --- Phase 2: Execute timeline (traffic / update) --- */
+	// --- Phase 2: Execute timeline (traffic / update) ---
 	const char* p = timeline;
 	for (uintptr_t t = 0; t < time_cnt && p != NULL; t++) {
-		/* Union: first byte is option index (0 = act_traffic, 1 = act_update) */
-		uint8_t tag = (uint8_t)*p;
+		// Union: first byte is option index (0 = act_traffic, 1 = act_update)
+		uint8 tag = (uint8)*p;
 		p++;
-		if (tag == SYZ_TC_ACT_TRAFFIC) {
+		if (tag == TC_SCN_ACT_TRAFFIC) {
 			const struct syz_tc_op_traffic* op = (const struct syz_tc_op_traffic*)p;
 			p += sizeof(struct syz_tc_op_traffic);
 			int pkt_len = op->packet_len;
@@ -597,17 +546,17 @@ static long syz_tc_run_scenario(volatile long a0, volatile long a1, volatile lon
 				}
 				close(pkt_sock);
 			}
-		} else if (tag == SYZ_TC_ACT_UPDATE) {
+		} else if (tag == TC_SCN_ACT_UPDATE) {
 			const struct syz_tc_op_update* op = (const struct syz_tc_op_update*)p;
 			p += sizeof(struct syz_tc_op_update);
 			int32_t noff = op->new_offset;
 			int32_t nlen = op->new_len;
 			if (nlen <= 0 || noff < 0 ||
-			    (uintptr_t)noff + (uintptr_t)nlen > timeline_len || nlen > SYZ_TC_BLOB_MAX)
+			    (uintptr_t)noff + (uintptr_t)nlen > timeline_len || nlen > TC_SCN_BLOB_MAX)
 				continue;
 			if ((unsigned int)op->target_id >= topo_cnt)
 				continue;
-			uint32_t handle = handle_map[(unsigned int)op->target_id];
+			uint32 handle = handle_map[(unsigned int)op->target_id];
 			struct tcmsg tcm;
 			memset(&tcm, 0, sizeof(tcm));
 			tcm.tcm_family = AF_UNSPEC;
@@ -619,13 +568,14 @@ static long syz_tc_run_scenario(volatile long a0, volatile long a1, volatile lon
 			memcpy(nlmsg.pos, timeline_blob + noff, (int)nlen);
 			nlmsg.pos += NLA_ALIGN(nlen);
 			netlink_done(&nlmsg);
-			if (netlink_send_ext(&nlmsg, sock, 0, NULL, false) < 0)
+			if (netlink_send_ext(&nlmsg, sock, 0, NULL, false) < 0) {
 				debug("syz_tc_run_scenario: update node %d failed: %s\n", op->target_id, strerror(errno));
+			}
 		}
 	}
 
-	/* --- Phase 3: Delete root qdisc (cleanup) --- */
-	if (topology[0].role == SYZ_TC_ROLE_QDISC) {
+	// --- Phase 3: Delete root qdisc (cleanup) ---
+	if (topology[0].role == TC_SCN_ROLE_QDISC) {
 		struct tcmsg tcm;
 		memset(&tcm, 0, sizeof(tcm));
 		tcm.tcm_family = AF_UNSPEC;
@@ -633,8 +583,9 @@ static long syz_tc_run_scenario(volatile long a0, volatile long a1, volatile lon
 		tcm.tcm_handle = handle_map[0];
 		tcm.tcm_parent = TC_H_ROOT;
 		netlink_init(&nlmsg, RTM_DELQDISC, NLM_F_REQUEST | NLM_F_ACK, &tcm, sizeof(tcm));
-		if (netlink_send_ext(&nlmsg, sock, 0, NULL, false) < 0)
+		if (netlink_send_ext(&nlmsg, sock, 0, NULL, false) < 0) {
 			debug("syz_tc_run_scenario: delete root qdisc failed: %s\n", strerror(errno));
+		}
 	}
 
 	close(sock);
@@ -642,6 +593,10 @@ static long syz_tc_run_scenario(volatile long a0, volatile long a1, volatile lon
 }
 #endif
 
+// TODO: drop this guard together with syz_tc_run_scenario (it only exists because syz_tc_run_scenario
+// pulls in the netlink helpers above but does not use netlink_query_family_id).
+#if SYZ_EXECUTOR || SYZ_NET_DEVICES || SYZ_NET_INJECTION || SYZ_DEVLINK_PCI || SYZ_WIFI || SYZ_802154 || \
+    __NR_syz_genetlink_get_family_id || __NR_syz_80211_inject_frame || __NR_syz_80211_join_ibss || SYZ_NIC_VF
 static int netlink_query_family_id(struct nlmsg* nlmsg, int sock, const char* family_name, bool dofail)
 {
 	struct genlmsghdr genlhdr;
@@ -672,6 +627,7 @@ static int netlink_query_family_id(struct nlmsg* nlmsg, int sock, const char* fa
 
 	return id;
 }
+#endif
 
 #if SYZ_EXECUTOR || SYZ_NET_DEVICES || SYZ_DEVLINK_PCI
 static int netlink_next_msg(struct nlmsg* nlmsg, unsigned int offset,
@@ -725,6 +681,8 @@ static void netlink_add_device(struct nlmsg* nlmsg, int sock, const char* type,
 static void netlink_add_veth(struct nlmsg* nlmsg, int sock, const char* name,
 			     const char* peer)
 {
+	netlink_add_device_impl(nlmsg, "veth", name, false);
+	netlink_nest(nlmsg, IFLA_INFO_DATA);
 	netlink_nest(nlmsg, VETH_INFO_PEER);
 	nlmsg->pos += sizeof(struct ifinfomsg);
 	netlink_attr(nlmsg, IFLA_IFNAME, peer, strlen(peer));
