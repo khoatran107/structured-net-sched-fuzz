@@ -77,6 +77,9 @@ func TestTCKindTable(t *testing.T) {
 // checkTCProg checks that p is valid and survives serialization round trip.
 func checkTCProg(t *testing.T, target *Target, p *Prog) {
 	t.Helper()
+	// The TC mutators are called directly in tests; Mutate sanitizes the result
+	// (e.g. the tc action index neutralization of stock argument mutations in timeline calls).
+	p.sanitizeFix()
 	if err := p.validate(); err != nil {
 		t.Fatalf("invalid program: %v\n%s", err, p.Serialize())
 	}
