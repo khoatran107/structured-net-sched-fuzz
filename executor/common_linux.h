@@ -375,8 +375,8 @@ static int netlink_next_msg(struct nlmsg* nlmsg, unsigned int offset,
 // per CPU per interface which takes a long time on machines with many cores.
 static unsigned int queue_count = 2;
 
-static void netlink_add_device_impl(struct nlmsg* nlmsg, const char* type,
-				    const char* name, bool up)
+static void netlink_add_device_queues_impl(struct nlmsg* nlmsg, const char* type,
+					   const char* name, bool up, unsigned int queues)
 {
 	struct ifinfomsg hdr;
 	memset(&hdr, 0, sizeof(hdr));
@@ -386,11 +386,17 @@ static void netlink_add_device_impl(struct nlmsg* nlmsg, const char* type,
 	if (name)
 		netlink_attr(nlmsg, IFLA_IFNAME, name, strlen(name));
 
-	netlink_attr(nlmsg, IFLA_NUM_TX_QUEUES, &queue_count, sizeof(queue_count));
-	netlink_attr(nlmsg, IFLA_NUM_RX_QUEUES, &queue_count, sizeof(queue_count));
+	netlink_attr(nlmsg, IFLA_NUM_TX_QUEUES, &queues, sizeof(queues));
+	netlink_attr(nlmsg, IFLA_NUM_RX_QUEUES, &queues, sizeof(queues));
 
 	netlink_nest(nlmsg, IFLA_LINKINFO);
 	netlink_attr(nlmsg, IFLA_INFO_KIND, type, strlen(type));
+}
+
+static void netlink_add_device_impl(struct nlmsg* nlmsg, const char* type,
+				    const char* name, bool up)
+{
+	netlink_add_device_queues_impl(nlmsg, type, name, up, queue_count);
 }
 #endif
 
@@ -406,16 +412,16 @@ static void netlink_add_device(struct nlmsg* nlmsg, int sock, const char* type,
 	}
 }
 
-static void netlink_add_veth(struct nlmsg* nlmsg, int sock, const char* name,
-			     const char* peer)
+static void netlink_add_veth_queues(struct nlmsg* nlmsg, int sock, const char* name,
+				    const char* peer, unsigned int queues)
 {
-	netlink_add_device_impl(nlmsg, "veth", name, false);
+	netlink_add_device_queues_impl(nlmsg, "veth", name, false, queues);
 	netlink_nest(nlmsg, IFLA_INFO_DATA);
 	netlink_nest(nlmsg, VETH_INFO_PEER);
 	nlmsg->pos += sizeof(struct ifinfomsg);
 	netlink_attr(nlmsg, IFLA_IFNAME, peer, strlen(peer));
-	netlink_attr(nlmsg, IFLA_NUM_TX_QUEUES, &queue_count, sizeof(queue_count));
-	netlink_attr(nlmsg, IFLA_NUM_RX_QUEUES, &queue_count, sizeof(queue_count));
+	netlink_attr(nlmsg, IFLA_NUM_TX_QUEUES, &queues, sizeof(queues));
+	netlink_attr(nlmsg, IFLA_NUM_RX_QUEUES, &queues, sizeof(queues));
 	netlink_done(nlmsg);
 	netlink_done(nlmsg);
 	netlink_done(nlmsg);
@@ -423,6 +429,12 @@ static void netlink_add_veth(struct nlmsg* nlmsg, int sock, const char* name,
 	if (err < 0) {
 		debug("netlink: adding device %s type veth peer %s: %s\n", name, peer, strerror(errno));
 	}
+}
+
+static void netlink_add_veth(struct nlmsg* nlmsg, int sock, const char* name,
+			     const char* peer)
+{
+	netlink_add_veth_queues(nlmsg, sock, name, peer, queue_count);
 }
 
 static void netlink_add_xfrm(struct nlmsg* nlmsg, int sock, const char* name)
@@ -605,7 +617,7 @@ static void netlink_add_addr6(struct nlmsg* nlmsg, int sock,
 }
 #endif
 
-#if SYZ_EXECUTOR || SYZ_NET_INJECTION
+#if SYZ_EXECUTOR || SYZ_NET_DEVICES || SYZ_NET_INJECTION
 static void netlink_add_neigh(struct nlmsg* nlmsg, int sock, const char* name,
 			      const void* addr, int addrsize, const void* mac, int macsize)
 {
@@ -1485,6 +1497,29 @@ static void netlink_nicvf_setup(void)
 }
 #endif // SYZ_NIC_VF
 
+// Multiqueue device for the TC tree fuzzer (prog/tc_tree.go): a veth pair
+// tc_veth0 <-> tc_veth1 with TC_VETH_QUEUES TX/RX queues on both ends, so that
+// multiqueue qdiscs (mq, mqprio, taprio, multiq, cake_mq) can be attached to tc_veth0.
+// tc_veth0 has TC_VETH_IPV4/24 and a permanent neighbor TC_VETH_REMOTE_IPV4,
+// so IPv4 traffic to TC_VETH_REMOTE_IPV4 egresses through tc_veth0's qdiscs
+// (tc_veth1 has no address and drops it).
+#define TC_VETH_QUEUES 8
+#define TC_VETH_IPV4 "172.30.0.1"
+#define TC_VETH_REMOTE_IPV4 "172.30.0.2"
+#define TC_VETH_REMOTE_MAC 0x021e0000aaaaull
+
+static void initialize_tc_netdevices(int sock)
+{
+	netlink_add_veth_queues(&nlmsg, sock, "tc_veth0", "tc_veth1", TC_VETH_QUEUES);
+	netlink_add_addr4(&nlmsg, sock, "tc_veth0", TC_VETH_IPV4);
+	netlink_device_change(&nlmsg, sock, "tc_veth0", true, 0, 0, 0, NULL);
+	netlink_device_change(&nlmsg, sock, "tc_veth1", true, 0, 0, 0, NULL);
+	struct in_addr remote;
+	inet_pton(AF_INET, TC_VETH_REMOTE_IPV4, &remote);
+	uint64 mac = TC_VETH_REMOTE_MAC;
+	netlink_add_neigh(&nlmsg, sock, "tc_veth0", &remote, sizeof(remote), &mac, ETH_ALEN);
+}
+
 // We test in a separate namespace, which does not have any network devices initially (even lo).
 // Create/up as many as we can.
 static void initialize_netdevices(void)
@@ -1689,6 +1724,7 @@ static void initialize_netdevices(void)
 		uint64 macaddr = DEV_MAC + ((i + 10ull) << 40);
 		netlink_device_change(&nlmsg, sock, devices[i].name, true, 0, &macaddr, devices[i].macsize, NULL);
 	}
+	initialize_tc_netdevices(sock);
 	close(sock);
 }
 
