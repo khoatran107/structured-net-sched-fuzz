@@ -47,30 +47,12 @@ func (r *randGen) maybeGenerateTCProg(s *state, ncalls int) []*Call {
 }
 
 // mutateTC does a single structural mutation of the program's TC tree:
-// lifts the tree, regenerates a random subtree (or generates a new tree if the
-// program has none), and rebuilds the program keeping timeline calls.
-// TODO(phase 2): splice/graft/cut/param mutation and timeline operators.
+// lifts the tree, applies operators from tcMutateOps (chosen by weight, see
+// tc_mutate.go) until the tree changes, and rebuilds the program keeping timeline
+// calls. If the program has no tree, a new one is generated.
+// Timeline mutations are dispatched separately (see mutation.go).
 func (ctx *mutator) mutateTC() bool {
-	p, r := ctx.p, ctx.r
-	d := p.Target.tcDesc()
-	if d == nil || ctx.noMutate[d.sendmsg.ID] {
-		return false
-	}
-	l := LiftTCTree(p)
-	if !r.mutateTCTree(l.Tree) {
-		return false
-	}
-	// Respect the max number of calls in the program.
-	maxCalls := ctx.ncalls - len(l.Timeline)
-	if l.Sock == nil {
-		maxCalls-- // socket$nl_route
-	}
-	if maxCalls < 1 {
-		return false
-	}
-	l.Tree.Trim(min(maxCalls, TCMaxTreeCalls))
-	rebuildTCProg(r, p, l, l.Tree)
-	return true
+	return ctx.mutateTCTreeOps(nil, tcMutateAttempts)
 }
 
 // mutateTCTree regenerates a random subtree of t in place.
