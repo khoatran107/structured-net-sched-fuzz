@@ -51,8 +51,20 @@ func (r *randGen) maybeGenerateTCProg(s *state, ncalls int) []*Call {
 // tc_mutate.go) until the tree changes, and rebuilds the program keeping timeline
 // calls. If the program has no tree, a new one is generated.
 // Timeline mutations are dispatched separately (see mutation.go).
+// Returns false if the choice table does not allow the calls the tree is lowered into.
 func (ctx *mutator) mutateTC() bool {
+	if !ctx.tcCallsEnabled() {
+		return false
+	}
 	return ctx.mutateTCTreeOps(nil, tcMutateAttempts)
+}
+
+// tcCallsEnabled returns true if the TC mutators may emit socket$nl_route and
+// sendmsg$nl_route_sched calls: the target supports TC trees and the choice table
+// (if any) allows generation of these calls.
+func (ctx *mutator) tcCallsEnabled() bool {
+	d := ctx.p.Target.tcDesc()
+	return d != nil && (ctx.ct == nil || ctx.ct.Generatable(d.sendmsg.ID) && ctx.ct.Generatable(d.socket.ID))
 }
 
 // mutateTCTree regenerates a random subtree of t in place.

@@ -346,6 +346,42 @@ func TestTCMutate(t *testing.T) {
 	checkTCProg(t, target, p)
 }
 
+// TestTCMutateChoiceTable checks that mutateTC does nothing if the choice table does not
+// allow the calls the tree is lowered into.
+func TestTCMutateChoiceTable(t *testing.T) {
+	target, rs, _ := initTCTest(t)
+	r := newRand(target, rs)
+	for _, disabled := range []string{"sendmsg$nl_route_sched", "socket$nl_route"} {
+		enabled := map[*Syscall]bool{
+			target.SyscallMap["socket$nl_route"]:        true,
+			target.SyscallMap["sendmsg$nl_route_sched"]: true,
+			target.SyscallMap["close"]:                  true,
+		}
+		delete(enabled, target.SyscallMap[disabled])
+		ct := target.BuildChoiceTable(nil, enabled)
+		p, err := target.LowerTCTree(rand.NewSource(r.Int63()), r.generateTCTree(0))
+		if err != nil {
+			t.Fatal(err)
+		}
+		before := string(p.Serialize())
+		for i := 0; i < 10; i++ {
+			ctx := &mutator{p: p, r: r, ncalls: RecommendedCalls, ct: ct, opts: DefaultMutateOpts}
+			if ctx.mutateTC() {
+				t.Fatalf("mutateTC succeeded with %v disabled", disabled)
+			}
+		}
+		if after := string(p.Serialize()); after != before {
+			t.Fatalf("mutateTC changed the program with %v disabled", disabled)
+		}
+		// Empty program: no tree must be generated either.
+		p = &Prog{Target: target}
+		ctx := &mutator{p: p, r: r, ncalls: RecommendedCalls, ct: ct, opts: DefaultMutateOpts}
+		if ctx.mutateTC() || len(p.Calls) != 0 {
+			t.Fatalf("mutateTC generated a tree with %v disabled", disabled)
+		}
+	}
+}
+
 func TestTCGenerateHook(t *testing.T) {
 	target, rs, _ := initTCTest(t)
 	enabled := map[*Syscall]bool{

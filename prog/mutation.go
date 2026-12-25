@@ -168,8 +168,7 @@ func (ctx *mutator) mutateTCDispatch(ok *bool) bool {
 	}
 	// The TC mutators emit socket$nl_route/sendmsg$nl_route_sched calls:
 	// don't use them if the choice table does not allow these calls.
-	d := ctx.p.Target.tcDesc()
-	if d == nil || ctx.ct != nil && (!ctx.ct.Generatable(d.sendmsg.ID) || !ctx.ct.Generatable(d.socket.ID)) {
+	if !ctx.tcCallsEnabled() {
 		return false
 	}
 	v := ctx.r.Intn(100)
