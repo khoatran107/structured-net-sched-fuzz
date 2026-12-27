@@ -30,7 +30,7 @@ Pipeline:
 Usage (the VM is the usual trixie image; ssh port 10071 is just an example):
 
 ```
-D=/home/khoa/fuzzing/tcseed
+D=/path/to/tcseed
 python3 tools/syz-tcseed/capture/gen_capture.py \
     $LINUX/tools/testing/selftests/tc-testing/tc-tests > $D/capture.sh
 # boot a VM: qemu-system-x86_64 -m 2048 -smp 2 -enable-kvm -cpu host -snapshot \
@@ -46,10 +46,9 @@ go build -o syz-tcseed ./tools/syz-tcseed
 ./syz-tcseed build -log $D/capture.log -out $D [-combos 200] [-seed 1] [-v]
 ```
 
-If a test hangs the kernel (tdc's taprio test 831f, "too short cycle-time", is accepted
-by the kernel and soft-locks it a few seconds later), resume after it with
+If a test hangs the kernel, resume after it with
 `gen_capture.py --start N --skip ID ...` in a fresh VM and concatenate the logs.
-`build -skip 831f` (the default) leaves such tests out of the seeds.
+`build -skip IDS` leaves such tests out of the seeds (the default skips one known test).
 
 Outputs in `-out`:
 
