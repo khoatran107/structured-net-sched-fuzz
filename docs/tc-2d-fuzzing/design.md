@@ -383,11 +383,21 @@ filters of one test onto the tree of another. The trees are lowered with
 
 ## Kernel hang neutralization
 
-During development a kernel hang was found that is triggered by duplicate action
-indexes within one request. Until it is fixed upstream, `Fix` avoids it in generated
-trees. The linux `Neutralize` callback also rewrites `syz_tc_nl`/`sendmsg$nl_route_sched`
-calls produced by stock mutations, gated by the `tcNeutralizeActionIndexLivelock` flag
-in `sys/linux/init.go`. Set the flag to false once the kernel is fixed.
+Two kernel hangs were found during development (described in
+[results.md](results.md#kernel-issues-found)). Left alone, they would stall VMs over and over
+and keep the fuzzer away from everything else.
+
+- **Duplicate action indexes in one filter request** (the `tc_new_tfilter()` livelock):
+  when a filter's action list contains an action kind more than once, `Fix` sets the
+  index of every action of that kind to 0 (auto-allocate), because an auto index can
+  collide with an explicit one too. The linux `Neutralize` callback applies the same rule
+  to `syz_tc_nl`/`sendmsg$nl_route_sched` calls that stock mutations produce
+  (`RTM_NEWACTION` is left alone, since its replays are bounded). This is gated by the `tcNeutralizeActionIndexLivelock` flag in
+  `sys/linux/init.go`. Set the flag to false once the kernel is fixed.
+- **taprio with a tiny cycle-time**: in sane mode, the taprio parameter generator
+  (`prog/tc_sane.go`) sets `cycle-time` to at least the sum of the entry intervals.
+  Raw-mode parameters (12%) are not filtered, so the fuzzer can still hit this hang.
+  `syz-tcseed build` leaves tdc test `831f` out of the seeds by default.
 
 ## Syscall descriptions
 

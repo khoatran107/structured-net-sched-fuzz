@@ -89,7 +89,7 @@ These are single runs on one machine, not a rigorous evaluation. See
 | net/sched PCs, long runs (corpus kept across restarts) | 8,791 (multiqueue) → 9,473 (feedback + seeds) |
 | Kernel acceptance of generated tree calls | 26.5% → 87.9% |
 | Seed corpus from tdc | 1,114 programs, 98.8% of tree calls / 96.9% of trees accepted |
-| Kernel hangs found in net/sched | 2 (being reported upstream; details withheld) |
+| Kernel hangs found in net/sched | 2: unkillable livelock in `tc_new_tfilter()` on duplicate action indexes; soft lockup from taprio with a 100 ns cycle-time ([details](docs/tc-2d-fuzzing/results.md#kernel-issues-found)) |
 
 ## Documentation
 

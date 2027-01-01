@@ -238,7 +238,9 @@ func (arch *arch) neutralize(c *prog.Call, fixStructure bool) error {
 // net/sched: two actions of the same kind in one filter's action list (TCA_*_ACT) that
 // resolve to the same action index (the same explicit index, or index 0 plus an explicit
 // index equal to the auto-allocated one) make tc_new_tfilter replay the request forever
-// on -EAGAIN from tcf_idr_check_alloc with RTNL held: the machine hangs unkillably.
+// on -EAGAIN from tcf_idr_check_alloc (dropping and re-taking RTNL on each replay): the
+// task burns a CPU, ignores SIGKILL and never returns. See
+// docs/tc-2d-fuzzing/results.md ("Kernel issues found").
 // When enabled, indexes of actions of a kind that occurs several times in an action
 // list of sendmsg$nl_route_sched/syz_tc_nl are set to 0 (see prog.Target.NeutralizeTCActionIndexes;
 // generated TC trees avoid it in prog/tc_tree.go Fix as well).

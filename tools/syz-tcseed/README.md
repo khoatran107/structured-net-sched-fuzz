@@ -48,7 +48,8 @@ go build -o syz-tcseed ./tools/syz-tcseed
 
 If a test hangs the kernel, resume after it with
 `gen_capture.py --start N --skip ID ...` in a fresh VM and concatenate the logs.
-`build -skip IDS` leaves such tests out of the seeds (the default skips one known test).
+`build -skip IDS` leaves such tests out of the seeds (the default skips `831f`: taprio with a 100 ns cycle-time on
+tc_veth0 soft-locks the kernel).
 
 Outputs in `-out`:
 

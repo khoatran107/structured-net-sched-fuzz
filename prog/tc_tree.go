@@ -1619,8 +1619,8 @@ func (c *tcChecker) checkFilter(f *TCFilter, owner *TCNode, classes map[*TCNode]
 // two actions of the same kind in one list that end up with the same index (explicitly,
 // or one explicit index equal to the index auto-allocated for an earlier action with
 // index 0) make tc_new_tfilter replay forever: tcf_idr_check_alloc returns -EAGAIN for
-// the index reserved by the first one, the whole request is replayed with RTNL held,
-// and the machine hangs in an unkillable state. So the indexes of all actions of a kind
+// the index reserved by the first one, the whole request is replayed without limit,
+// and the task spins forever, ignoring SIGKILL. So the indexes of all actions of a kind
 // that occurs several times in the list are returned.
 func tcLivelockActionIndexes(d *tcDesc, acts []Arg) []*ConstArg {
 	kinds := make(map[string]int)

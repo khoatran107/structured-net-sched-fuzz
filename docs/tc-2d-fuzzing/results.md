@@ -148,10 +148,89 @@ Several are likely known issues or side effects of fault injection and timeouts:
 
 ## Kernel issues found
 
-Two kernel hangs in net/sched turned up during development: one in the action API, one
-in taprio. They are being reported upstream, and details are withheld until then. The
-fuzzer neutralizes the first one by default (see
+Two kernel hangs in net/sched turned up during development. Both were found on
+v7.4 (x86_64, KASAN, QEMU). Neither has been reported upstream yet.
+
+### 1. Unkillable livelock in `tc_new_tfilter()` on duplicate action indexes
+
+Found by the fuzzer and confirmed by hand. A filter request (`RTM_NEWTFILTER`) whose
+action list holds two actions of the same kind with the same, not yet existing, index
+never returns:
+
+```sh
+tc qdisc add dev lo clsact
+tc filter add dev lo ingress matchall action gact pass index 1 action gact pass index 1
+# also hangs: auto index followed by the index the kernel will pick
+tc filter add dev lo ingress matchall action gact pass action gact pass index 1
+```
+
+It needs only `CAP_NET_ADMIN` in a network namespace, so an unprivileged user can
+trigger it with `unshare -Urn`. It happens with every classifier tested (matchall, u32,
+flower, basic). The task:
+
+- keeps a CPU at 80-100% system time, replaying the request about 8,500 times a second.
+  On clsact/ingress every replay also calls `synchronize_rcu_expedited()`;
+- ignores `SIGKILL`: the loop has no signal check. A killed task only exits by chance,
+  when a `mutex_lock_killable()` inside a per-CPU allocation happens to be contended;
+- drops and re-takes RTNL on every replay. Other RTNL users keep working and no
+  hung-task warning appears, which makes the hang easy to miss.
+
+**Root cause.** `tcf_action_init()` reserves the index of each new action with an
+`ERR_PTR(-EBUSY)` placeholder in the IDR, and publishes all actions of the batch only at
+the end (`tcf_idr_insert_many()`, from 0fedc63fadf0, v5.9). When the second action asks
+for the same index, `tcf_idr_check_alloc()` finds the first action's placeholder and
+treats it as a concurrent insert by another task: it returns `-EAGAIN`. The error path
+releases the reservation, and `tc_new_tfilter()` does `goto replay` on `-EAGAIN` with no
+limit. The replay starts from the same state, so it fails the same way forever.
+
+d864319871b0 ("net/sched: act_api: fix possible infinite loop in
+tcf_idr_check_alloc()", v6.10) replaced the in-function retry with `-EAGAIN`. That
+bounded the `RTM_NEWACTION` path: `tcf_action_add()` retries 10 times, so
+`tc actions add ... index 1 ... index 1` now fails with `EAGAIN`. The filter path was
+left with an unbounded replay, so the fix is incomplete. v6.10 through v7.4 are
+affected, going by the code history; only v7.4 was tested.
+
+**Possible fixes.** Reject a duplicate (kind, index) within one batch with `-EINVAL`, or
+bind the later slot to the earlier action. As defence in depth, bound the replays in
+`tc_new_tfilter()` (and the `RTM_NEWCHAIN` replay) and stop on `fatal_signal_pending()`.
+
+The fuzzer avoids this hang by default (see
 [design.md](design.md#kernel-hang-neutralization)).
+
+### 2. taprio soft lockup with a 100 ns cycle-time
+
+Found while building the seed corpus. tdc test `831f` ("Add taprio Qdisc with too short
+cycle-time") expects the kernel to reject this command, and on netdevsim it does. Run on
+a veth device (`tc_veth0`, 8 TX queues), the kernel accepts it:
+
+```sh
+tc qdisc add dev tc_veth0 root handle 1: taprio num_tc 2 queues 1@0 1@1 \
+    sched-entry S 01 200000 sched-entry S 02 200000 cycle-time 100 clockid CLOCK_TAI
+```
+
+A few seconds later the VM soft-locks: `watchdog: BUG: soft lockup - CPU#1 stuck for 22s`,
+in a task waiting in `smp_call_function_many_cond()` for a TLB-flush IPI that another CPU
+never answers. The hang happened twice, once during capture and once when the seed was
+replayed.
+
+**Why it is accepted.** The only lower bound on the cycle-time in `parse_taprio_schedule()`
+is `num_entries * length_to_duration(q, ETH_ZLEN)`, the time needed to send one
+minimum-size frame per entry, at the link speed the driver reports. veth reports
+10 Gbit/s, which is 800 ps per byte, so the bound is 2 × 48 ns = 96 ns and 100 ns
+passes. netdevsim reports no speed, so taprio assumes 10 Mbit/s, the bound is about
+96 µs, and the command is rejected. The test only passes because of the device it runs on.
+
+**Likely cause of the lockup (not yet confirmed by tracing).** taprio's software
+scheduler re-arms its `advance_sched` hrtimer once per cycle. With a 100 ns cycle, the CPU
+that owns the timer spends nearly all its time in timer interrupts and stops answering
+IPIs. A fix would be a floor on the cycle-time that does not depend on the reported link
+speed, or one based on timer resolution.
+
+The `BUG: soft lockup in corrupted` and `INFO: task hung in inet_rtm_newaddr` crashes
+above may be this hang reached through fuzzing, but this has not been checked.
+The fuzzer does not fully avoid it: sane taprio parameters keep the cycle-time at or
+above the sum of the intervals, but raw-mode parameters are not filtered.
+`syz-tcseed build` skips `831f` by default.
 
 ## Coverage report fix
 

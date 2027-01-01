@@ -129,7 +129,8 @@ scp $S -P 10071 root@127.0.0.1:/root/capture.log $D/
   netlink socket and every `NLMSG_ERROR` ack, using raw syscalls only.
 - If a test hangs the kernel, start a fresh VM and resume after it with `--start N`
   and/or `--skip ID`, then concatenate the logs. `syz-tcseed build -skip` (default:
-  one known test) leaves such tests out of the seeds.
+  `831f`, the taprio test that hangs the kernel, see
+  [results.md](results.md#2-taprio-soft-lockup-with-a-100-ns-cycle-time)) leaves such tests out of the seeds.
 
 ### 2. Build
 
